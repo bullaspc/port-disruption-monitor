@@ -7,8 +7,9 @@ import pydeck as pdk
 import streamlit as st
 
 from port_monitor.config import chokepoint_lookup, load_config, port_lookup
-from port_monitor.impact import exposure_totals, find_impacted, load_schedule
+from port_monitor.impact import exposed_vessels, find_impacted, load_schedule
 from port_monitor.pipeline import run
+from port_monitor.report import build_digest, executive_summary, send_email, smtp_configured
 from port_monitor.store import Store
 
 st.set_page_config(page_title="ME Port Disruption Monitor", page_icon="⚓", layout="wide")
@@ -57,15 +58,36 @@ if types:
 leaders = view.drop_duplicates("cluster_id")
 schedule = load_schedule(str(Path(cfg["_root"]) / cfg["pipeline"]["schedule_path"]))
 impacted = find_impacted(view, schedule, cfg["pipeline"]["impact_horizon_days"])
-n_vessels, n_containers = exposure_totals(impacted)
+n_vessels = exposed_vessels(impacted)
 
 # ---------------------------------------------------------------- KPIs
 st.title("Middle East port & chokepoint disruptions")
-k = st.columns(4)
+k = st.columns(3)
 k[0].metric("Distinct events", len(leaders))
 k[1].metric("Severity ≥ 4", int((leaders["severity"] >= 4).sum()))
 k[2].metric("Vessels exposed", n_vessels)
-k[3].metric("Containers exposed", f"{n_containers:,}")
+
+# ---------------------------------------------------------------- email digest
+with st.expander("📧 Email this digest"):
+    to = st.text_input("Recipients (comma-separated)", value=os.getenv("EMAIL_TO", ""))
+    if not smtp_configured():
+        st.caption("Email not configured: add SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD "
+                   "(and optionally EMAIL_FROM, EMAIL_TO) to the app secrets.")
+    if st.button("Send email", disabled=not smtp_configured()):
+        recipients = [r.strip() for r in to.split(",") if r.strip()]
+        if not recipients:
+            st.warning("Add at least one recipient.")
+        else:
+            try:
+                with st.spinner("Building and sending digest..."):
+                    summary = executive_summary(view, impacted, cfg["llm"]["model"])
+                    path = build_digest(view, impacted, summary,
+                                        str(Path(cfg["storage"]["sqlite_path"]).parent))
+                    send_email(path.read_text(encoding="utf-8"),
+                               f"Port disruption digest - {pd.Timestamp.now():%d %b %Y}", recipients)
+                st.success(f"Sent to {', '.join(recipients)}")
+            except Exception as e:
+                st.error(f"Email failed: {e}")
 
 # ---------------------------------------------------------------- map
 ports, chokes = port_lookup(cfg), chokepoint_lookup(cfg)
@@ -106,7 +128,7 @@ with right:
     if impacted.empty:
         st.write("No scheduled calls exposed.")
     else:
-        st.dataframe(impacted[["severity", "vessel", "voyage", "port_name", "eta", "exposure", "containers"]],
+        st.dataframe(impacted[["severity", "vessel", "voyage", "port_name", "eta", "exposure"]],
                      column_config={"eta": st.column_config.DatetimeColumn(format="DD MMM"),
                                     "severity": st.column_config.NumberColumn(format="S%d")},
                      hide_index=True, width="stretch")

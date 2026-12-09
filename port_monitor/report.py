@@ -20,9 +20,9 @@ def executive_summary(events: pd.DataFrame, impacted: pd.DataFrame, model: str) 
         return "No relevant disruptions detected in the period."
     lines = [f"- [S{r.severity}] {r.port_name or r.chokepoint}: {r.summary} Impact: {r.operational_impact}"
              for r in leaders.itertuples()]
-    from .impact import exposure_totals
-    v, c = exposure_totals(impacted)
-    exposure = f"{v} vessels / {c} containers exposed in the planning horizon." if v else "No scheduled calls exposed."
+    from .impact import exposed_vessels
+    v = exposed_vessels(impacted)
+    exposure = f"{v} vessels exposed in the planning horizon." if v else "No scheduled calls exposed."
     if not os.getenv("ANTHROPIC_API_KEY"):
         top = leaders.iloc[0]
         return (f"{len(leaders)} distinct disruptions detected; most severe: {top['title']} "
@@ -52,8 +52,8 @@ def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out
         f"<td>{r.published:%d %b %H:%M}</td></tr>" for r in leaders.itertuples())
     imp_rows = "".join(
         f"<tr><td>{badge(r.severity)}</td><td>{html.escape(r.vessel)}</td><td>{r.voyage}</td>"
-        f"<td>{r.port_name}</td><td>{r.eta:%d %b}</td><td>{r.exposure}</td><td>{int(r.containers)}</td></tr>"
-        for r in impacted.itertuples()) if not impacted.empty else "<tr><td colspan=7>None</td></tr>"
+        f"<td>{r.port_name}</td><td>{r.eta:%d %b}</td><td>{r.exposure}</td></tr>"
+        for r in impacted.itertuples()) if not impacted.empty else "<tr><td colspan=6>None</td></tr>"
 
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>Port disruption digest {now:%Y-%m-%d}</title><style>
@@ -68,7 +68,7 @@ small{{color:#4b5563}}</style></head><body>
 <h2>Disruptions ({len(leaders)})</h2>
 <table><tr><th>Sev</th><th>Location</th><th>Type</th><th>Status</th><th>Event</th><th>Published (UTC)</th></tr>{ev_rows}</table>
 <h2>Exposed vessel calls</h2>
-<table><tr><th>Sev</th><th>Vessel</th><th>Voyage</th><th>Port</th><th>ETA</th><th>Exposure</th><th>Containers</th></tr>{imp_rows}</table>
+<table><tr><th>Sev</th><th>Vessel</th><th>Voyage</th><th>Port</th><th>ETA</th><th>Exposure</th></tr>{imp_rows}</table>
 <p><small>Generated {now:%Y-%m-%d %H:%M} UTC by port-disruption-monitor.</small></p></body></html>"""
     path = Path(out_dir) / f"digest_{now:%Y%m%d}.html"
     path.write_text(doc, encoding="utf-8")
@@ -94,3 +94,27 @@ def send_teams_alert(event: dict, webhook_url: str, exposure: str = "") -> bool:
     except Exception as e:
         log.error("Teams alert failed: %s", e)
         return False
+
+
+# ---------------------------------------------------------------- email
+def smtp_configured() -> bool:
+    return all(os.getenv(k) for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+
+
+def send_email(html_body: str, subject: str, recipients: list[str]) -> None:
+    """Send an HTML email via SMTP (STARTTLS). Settings come from env vars / Streamlit secrets:
+    SMTP_HOST, SMTP_PORT (default 587), SMTP_USER, SMTP_PASSWORD, EMAIL_FROM (default SMTP_USER)."""
+    import smtplib
+    from email.message import EmailMessage
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = os.getenv("EMAIL_FROM") or os.environ["SMTP_USER"]
+    msg["To"] = ", ".join(recipients)
+    msg.set_content("This digest is HTML - please open it in an HTML-capable mail client.")
+    msg.add_alternative(html_body, subtype="html")
+
+    with smtplib.SMTP(os.environ["SMTP_HOST"], int(os.getenv("SMTP_PORT", "587")), timeout=30) as s:
+        s.starttls()
+        s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+        s.send_message(msg)

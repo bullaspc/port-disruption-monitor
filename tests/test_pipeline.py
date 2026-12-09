@@ -67,3 +67,19 @@ def test_demo_run_end_to_end(cfg, monkeypatch):
 def test_heuristic_resolved_is_low_severity(cfg):
     a = Gazetteer(cfg).tag(art("Aqaba port resumes normal operations after weekend closure"))
     assert HeuristicClassifier(cfg)(a)["severity"] == 1
+
+
+def test_send_email_builds_html_message(monkeypatch):
+    from unittest.mock import MagicMock, patch
+    from port_monitor.report import send_email, smtp_configured
+    for k, v in {"SMTP_HOST": "smtp.test", "SMTP_USER": "me@test", "SMTP_PASSWORD": "x"}.items():
+        monkeypatch.setenv(k, v)
+    assert smtp_configured()
+    with patch("smtplib.SMTP") as smtp:
+        server = MagicMock()
+        smtp.return_value.__enter__.return_value = server
+        send_email("<h1>hi</h1>", "Digest", ["a@test", "b@test"])
+    smtp.assert_called_once_with("smtp.test", 587, timeout=30)
+    server.starttls.assert_called_once()
+    sent = server.send_message.call_args[0][0]
+    assert sent["To"] == "a@test, b@test" and "<h1>hi</h1>" in sent.as_string()

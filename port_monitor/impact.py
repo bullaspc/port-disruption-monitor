@@ -1,4 +1,4 @@
-"""Join disruption events with the vessel schedule -> which calls/containers are exposed."""
+"""Join disruption events with the vessel schedule -> which vessel calls are exposed."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -8,7 +8,7 @@ import pandas as pd
 
 def load_schedule(path: str) -> pd.DataFrame:
     """CSV columns: vessel, voyage, service, port_unlocode, port_name, eta | eta_offset_days,
-    containers, teu, transits (semicolon list of chokepoints passed on the leg into this port)."""
+    transits (semicolon list of chokepoints passed on the leg into this port)."""
     df = pd.read_csv(path)
     if "eta" in df.columns:
         df["eta"] = pd.to_datetime(df["eta"], utc=True)
@@ -41,16 +41,13 @@ def find_impacted(events: pd.DataFrame, schedule: pd.DataFrame, horizon_days: in
     out = pd.concat(hits, ignore_index=True)
     out = out.drop_duplicates(["vessel", "voyage", "port_unlocode", "event_uid"])
     cols = ["severity", "event_type", "event_title", "exposure", "vessel", "voyage", "service",
-            "port_name", "eta", "containers", "teu", "event_uid"]
+            "port_name", "eta", "event_uid"]
     return out[cols].sort_values(["severity", "eta"], ascending=[False, True])
 
 
-def exposure_totals(impacted: pd.DataFrame) -> tuple[int, int]:
-    """(vessels, containers) counting each vessel call once even if hit by several events."""
-    if impacted.empty:
-        return 0, 0
-    calls = impacted.drop_duplicates(["vessel", "voyage", "port_name"])
-    return calls["vessel"].nunique(), int(calls["containers"].sum())
+def exposed_vessels(impacted: pd.DataFrame) -> int:
+    """Distinct vessels exposed, counting each vessel once even if hit by several events."""
+    return 0 if impacted.empty else impacted["vessel"].nunique()
 
 
 def _ev_cols(ev) -> dict:

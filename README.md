@@ -2,7 +2,7 @@
 
 Daily agent that scans maritime news for disruptions at Middle East ports and chokepoints
 (Hormuz, Bab el-Mandeb, Red Sea, Gulf of Aden, Suez), classifies them with Claude, and
-**joins them with the vessel schedule** to show which calls and containers are exposed.
+**joins them with the vessel schedule** to show which vessel calls are exposed.
 
 ```
 RSS + GDELT ──► gazetteer pre-filter ──► dedupe ──► Claude (tool-use JSON) ──► SQLite / BigQuery
@@ -50,9 +50,10 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 
 | What | How |
 |---|---|
-| Vessel schedule | `python run.py --schedule my_schedule.csv`. Columns: `vessel, voyage, service, port_unlocode, port_name, eta, containers, teu, transits` (transits = `;`-separated chokepoints on the inbound leg). Export it from SQL Server or BigQuery. |
+| Vessel schedule | `python run.py --schedule my_schedule.csv`. Columns: `vessel, voyage, service, port_unlocode, port_name, eta, transits` (transits = `;`-separated chokepoints on the inbound leg). Export it from SQL Server or BigQuery. |
 | Ports | Add or remove ports in `config.yaml → ports` (UN/LOCODE + aliases). |
 | Storage | `storage.bigquery.enabled: true` + `table`. Uses your default GCP credentials. |
+| Email | Dashboard → "📧 Email this digest". Add `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` (+ optional `EMAIL_FROM`, `EMAIL_TO`) to `.env` or the Streamlit Cloud secrets. |
 | Alerts | Teams channel → Workflows → *Post to a channel when a webhook request is received* → put the URL in `TEAMS_WEBHOOK_URL`. |
 | Sources | Add RSS feeds in `config.yaml → sources.rss`. Verify feed URLs from your network. |
 

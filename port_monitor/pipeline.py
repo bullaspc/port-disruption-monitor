@@ -11,7 +11,7 @@ from .classify import classify_all, get_classifier
 from .config import port_lookup
 from .dedupe import assign_cluster, drop_seen
 from .filters import prefilter
-from .impact import exposure_totals, find_impacted, load_schedule
+from .impact import exposed_vessels, find_impacted, load_schedule
 from .report import build_digest, executive_summary, send_teams_alert
 from .store import Store, write_bigquery
 
@@ -81,8 +81,8 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
         sent = []
         for e in alerts:
             exp = impacted[impacted["event_uid"] == e["uid"]] if not impacted.empty else impacted
-            v, c = exposure_totals(exp)
-            txt = f"{v} vessels / {c} containers in the next {cfg['pipeline']['impact_horizon_days']} days" if v else ""
+            v = exposed_vessels(exp)
+            txt = f"{v} vessels in the next {cfg['pipeline']['impact_horizon_days']} days" if v else ""
             if send_teams_alert(e, webhook, txt):
                 sent.append(e["uid"])
         store.mark_alerted(sent)
