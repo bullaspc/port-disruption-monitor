@@ -45,14 +45,47 @@ with st.sidebar:
     days = st.slider("Look back (days)", 1, 30, 7)
     min_sev = st.slider("Minimum severity", 1, 5, 2)
 
-events = Store(cfg["storage"]["sqlite_path"]).events_df(days=days)
-if events.empty:  # fresh container (Streamlit Cloud storage is ephemeral): seed with demo data
+# ---------------------------------------------------------------- sources
+def show_sources():
+    with st.expander("🔎 Sources searched"):
+        last = Path(cfg["storage"]["sqlite_path"]).parent / "last_fetch.json"
+        if last.exists():
+            st.markdown("**Last run**")
+            log_df = pd.DataFrame(json.loads(last.read_text(encoding="utf-8")))
+            st.dataframe(log_df[["type", "name", "status", "items", "url", "fetched_at"]],
+                         column_config={"url": st.column_config.LinkColumn("url")},
+                         hide_index=True, width="stretch")
+        st.markdown("**Configured for live mode**")
+        configured = [{"type": "RSS", "name": f["name"], "url": f["url"]} for f in cfg["sources"].get("rss", [])]
+        if cfg["sources"]["gdelt"]["enabled"]:
+            configured += [{"type": "GDELT", "name": label, "url": url} for label, url in
+                           gdelt_requests(cfg["ports"], cfg["chokepoints"], cfg["pipeline"]["lookback_hours"],
+                                          cfg["sources"]["gdelt"]["ports_per_query"])]
+        st.dataframe(pd.DataFrame(configured), column_config={"url": st.column_config.LinkColumn("url")},
+                     hide_index=True, width="stretch")
+        st.caption("Feeds and ports are edited in config.yaml. Article links are in the Events table.")
+
+
+DEMO_URL = "https://example.com/demo/"   # sample articles live under this prefix
+
+
+def load_events():
+    ev = Store(cfg["storage"]["sqlite_path"]).events_df(days=days)
+    is_demo = ev["url"].str.startswith(DEMO_URL)
+    return ev[is_demo] if demo else ev[~is_demo]   # never mix demo and live news
+
+
+events = load_events()
+if events.empty and demo:  # fresh container (Streamlit Cloud storage is ephemeral): seed demo data
     with st.spinner("First load: running demo pipeline..."):
         run(cfg, demo=True, use_llm=use_llm, send_alerts=False)
-    events = Store(cfg["storage"]["sqlite_path"]).events_df(days=days)
-    if events.empty:
-        st.info("No events found.")
-        st.stop()
+    events = load_events()
+if events.empty:
+    st.info("No live events yet. Click **Run pipeline now** in the sidebar to fetch live news "
+            "(last 24h). If it still shows nothing, check **Sources searched** below."
+            if not demo else "No events found.")
+    show_sources()
+    st.stop()
 
 types = st.sidebar.multiselect("Event type", sorted(events["event_type"].unique()))
 view = events[events["severity"] >= min_sev]
@@ -140,21 +173,4 @@ with st.expander("All items incl. duplicates (audit trail)"):
     st.dataframe(view[["cluster_id", "uid", "source", "title", "severity", "confidence", "classifier"]],
                  hide_index=True, width="stretch")
 
-# ---------------------------------------------------------------- sources
-with st.expander("🔎 Sources searched"):
-    last = Path(cfg["storage"]["sqlite_path"]).parent / "last_fetch.json"
-    if last.exists():
-        st.markdown("**Last run**")
-        log_df = pd.DataFrame(json.loads(last.read_text(encoding="utf-8")))
-        st.dataframe(log_df[["type", "name", "status", "items", "url", "fetched_at"]],
-                     column_config={"url": st.column_config.LinkColumn("url")},
-                     hide_index=True, width="stretch")
-    st.markdown("**Configured for live mode**")
-    configured = [{"type": "RSS", "name": f["name"], "url": f["url"]} for f in cfg["sources"].get("rss", [])]
-    if cfg["sources"]["gdelt"]["enabled"]:
-        configured += [{"type": "GDELT", "name": label, "url": url} for label, url in
-                       gdelt_requests(cfg["ports"], cfg["chokepoints"], cfg["pipeline"]["lookback_hours"],
-                                      cfg["sources"]["gdelt"]["ports_per_query"])]
-    st.dataframe(pd.DataFrame(configured), column_config={"url": st.column_config.LinkColumn("url")},
-                 hide_index=True, width="stretch")
-    st.caption("Feeds and ports are edited in config.yaml. Article links are in the Events table.")
+show_sources()
