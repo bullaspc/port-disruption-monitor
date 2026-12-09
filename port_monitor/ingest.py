@@ -21,18 +21,21 @@ def _utc(dt: datetime) -> datetime:
 
 
 # ---------------------------------------------------------------- RSS
-def fetch_rss(feeds: list[dict], since: datetime) -> list[Article]:
+def fetch_rss(feeds: list[dict], since: datetime, fetch_log: list | None = None) -> list[Article]:
     import feedparser
 
     out: list[Article] = []
     for feed in feeds:
+        entry = {"type": "RSS", "name": feed["name"], "url": feed["url"]}
         try:
             resp = requests.get(feed["url"], headers=UA, timeout=20)
             resp.raise_for_status()
             parsed = feedparser.parse(resp.content)
         except Exception as e:  # one bad feed must not kill the run
             log.warning("RSS %s failed: %s", feed["name"], e)
+            _record(fetch_log, entry, status=f"error: {e}"[:120], items=0)
             continue
+        before = len(out)
         for e in parsed.entries:
             ts = e.get("published_parsed") or e.get("updated_parsed")
             published = datetime(*ts[:6], tzinfo=timezone.utc) if ts else datetime.now(timezone.utc)
@@ -46,7 +49,13 @@ def fetch_rss(feeds: list[dict], since: datetime) -> list[Article]:
                 text=_strip_html(e.get("summary", "")),
             ))
         log.info("RSS %-25s -> %d items", feed["name"], len(parsed.entries))
+        _record(fetch_log, entry, status=f"HTTP {resp.status_code}", items=len(out) - before)
     return out
+
+
+def _record(fetch_log: list | None, entry: dict, **kw) -> None:
+    if fetch_log is not None:
+        fetch_log.append({**entry, **kw, "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
 
 
 def _strip_html(s: str) -> str:
@@ -55,29 +64,42 @@ def _strip_html(s: str) -> str:
 
 
 # ---------------------------------------------------------------- GDELT
-def fetch_gdelt(ports: list[dict], chokepoints: list[dict], lookback_hours: int,
-                ports_per_query: int = 6) -> list[Article]:
-    """Query GDELT DOC 2.0 in batches of place names (GDELT caps query length)."""
+def gdelt_requests(ports: list[dict], chokepoints: list[dict], lookback_hours: int,
+                   ports_per_query: int = 6) -> list[tuple[str, str]]:
+    """(label, full request URL) for each GDELT batch query - GDELT caps query length."""
     names = [p["name"] for p in ports] + [c["name"] for c in chokepoints]
-    out: list[Article] = []
+    reqs = []
     for i in range(0, len(names), ports_per_query):
         batch = names[i:i + ports_per_query]
         places = " OR ".join(f'"{n}"' for n in batch)
-        query = f"({places}) (port OR shipping OR vessel) sourcelang:english"
-        params = {"query": query, "mode": "artlist", "format": "json",
-                  "maxrecords": 75, "timespan": f"{lookback_hours}h", "sort": "datedesc"}
+        params = {"query": f"({places}) (port OR shipping OR vessel) sourcelang:english",
+                  "mode": "artlist", "format": "json", "maxrecords": 75,
+                  "timespan": f"{lookback_hours}h", "sort": "datedesc"}
+        url = requests.Request("GET", GDELT_URL, params=params).prepare().url
+        reqs.append((f"GDELT: {', '.join(batch)}", url))
+    return reqs
+
+
+def fetch_gdelt(ports: list[dict], chokepoints: list[dict], lookback_hours: int,
+                ports_per_query: int = 6, fetch_log: list | None = None) -> list[Article]:
+    """Query GDELT DOC 2.0 in batches of place names."""
+    out: list[Article] = []
+    for i, (label, url) in enumerate(gdelt_requests(ports, chokepoints, lookback_hours, ports_per_query)):
+        entry = {"type": "GDELT", "name": label, "url": url}
         try:
-            r = requests.get(GDELT_URL, params=params, headers=UA, timeout=30)
+            r = requests.get(url, headers=UA, timeout=30)
             r.raise_for_status()
             arts = r.json().get("articles", []) if r.text.strip() else []
+            _record(fetch_log, entry, status=f"HTTP {r.status_code}", items=len(arts))
         except Exception as e:
-            log.warning("GDELT batch %s failed: %s", batch, e)
+            log.warning("GDELT %s failed: %s", label, e)
+            _record(fetch_log, entry, status=f"error: {e}"[:120], items=0)
             arts = []
         for a in arts:
             published = datetime.strptime(a["seendate"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
             out.append(Article(title=a.get("title", ""), url=a["url"], published=published,
                                source=f"GDELT/{a.get('domain', '')}"))
-        log.info("GDELT batch %d -> %d items", i // ports_per_query + 1, len(arts))
+        log.info("GDELT batch %d -> %d items", i + 1, len(arts))
         time.sleep(5)  # GDELT asks for max 1 request / 5 s
     return out
 
@@ -109,13 +131,17 @@ def load_sample(path: str | Path) -> list[Article]:
                     published=now - timedelta(hours=r["hours_ago"])) for r in rows]
 
 
-def collect(cfg: dict, demo: bool = False) -> list[Article]:
+def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None) -> list[Article]:
     if demo:
-        return load_sample(Path(cfg["_root"]) / "sample_data" / "articles.json")
+        path = Path(cfg["_root"]) / "sample_data" / "articles.json"
+        arts = load_sample(path)
+        _record(fetch_log, {"type": "Sample", "name": "Demo articles (offline)",
+                            "url": str(path.relative_to(cfg["_root"]))}, status="local file", items=len(arts))
+        return arts
     since = datetime.now(timezone.utc) - timedelta(hours=cfg["pipeline"]["lookback_hours"])
-    articles = fetch_rss(cfg["sources"].get("rss", []), since)
+    articles = fetch_rss(cfg["sources"].get("rss", []), since, fetch_log)
     if cfg["sources"]["gdelt"]["enabled"]:
         articles += fetch_gdelt(cfg["ports"], cfg["chokepoints"],
                                 cfg["pipeline"]["lookback_hours"],
-                                cfg["sources"]["gdelt"]["ports_per_query"])
+                                cfg["sources"]["gdelt"]["ports_per_query"], fetch_log)
     return articles

@@ -8,6 +8,9 @@ import streamlit as st
 
 from port_monitor.config import chokepoint_lookup, load_config, port_lookup
 from port_monitor.impact import exposed_vessels, find_impacted, load_schedule
+import json
+
+from port_monitor.ingest import gdelt_requests
 from port_monitor.pipeline import run
 from port_monitor.report import build_digest, executive_summary, send_email, smtp_configured
 from port_monitor.store import Store
@@ -136,3 +139,22 @@ with right:
 with st.expander("All items incl. duplicates (audit trail)"):
     st.dataframe(view[["cluster_id", "uid", "source", "title", "severity", "confidence", "classifier"]],
                  hide_index=True, width="stretch")
+
+# ---------------------------------------------------------------- sources
+with st.expander("🔎 Sources searched"):
+    last = Path(cfg["storage"]["sqlite_path"]).parent / "last_fetch.json"
+    if last.exists():
+        st.markdown("**Last run**")
+        log_df = pd.DataFrame(json.loads(last.read_text(encoding="utf-8")))
+        st.dataframe(log_df[["type", "name", "status", "items", "url", "fetched_at"]],
+                     column_config={"url": st.column_config.LinkColumn("url")},
+                     hide_index=True, width="stretch")
+    st.markdown("**Configured for live mode**")
+    configured = [{"type": "RSS", "name": f["name"], "url": f["url"]} for f in cfg["sources"].get("rss", [])]
+    if cfg["sources"]["gdelt"]["enabled"]:
+        configured += [{"type": "GDELT", "name": label, "url": url} for label, url in
+                       gdelt_requests(cfg["ports"], cfg["chokepoints"], cfg["pipeline"]["lookback_hours"],
+                                      cfg["sources"]["gdelt"]["ports_per_query"])]
+    st.dataframe(pd.DataFrame(configured), column_config={"url": st.column_config.LinkColumn("url")},
+                 hide_index=True, width="stretch")
+    st.caption("Feeds and ports are edited in config.yaml. Article links are in the Events table.")

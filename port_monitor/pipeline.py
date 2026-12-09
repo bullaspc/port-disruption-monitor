@@ -1,6 +1,7 @@
 """End-to-end run: collect -> prefilter -> dedupe -> classify -> store -> impact -> digest/alerts."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 from datetime import datetime, timezone
@@ -23,7 +24,10 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     store = Store(cfg["storage"]["sqlite_path"])
     ports = port_lookup(cfg)
 
-    raw = ingest.collect(cfg, demo=demo)
+    fetch_log: list[dict] = []
+    raw = ingest.collect(cfg, demo=demo, fetch_log=fetch_log)
+    out_dir = Path(cfg["storage"]["sqlite_path"]).parent
+    (out_dir / "last_fetch.json").write_text(json.dumps(fetch_log, indent=2), encoding="utf-8")
     candidates = prefilter(raw, cfg)
     fresh = drop_seen(candidates, store.seen_uids())
     log.info("collected=%d  candidates=%d  new=%d", len(raw), len(candidates), len(fresh))
@@ -64,7 +68,7 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     schedule_path = schedule_path or str(Path(cfg["_root"]) / cfg["pipeline"]["schedule_path"])
     schedule = load_schedule(schedule_path)
     impacted = find_impacted(events_df, schedule, cfg["pipeline"]["impact_horizon_days"])
-    out_dir = str(Path(cfg["storage"]["sqlite_path"]).parent)
+    out_dir = str(out_dir)
     summary = executive_summary(events_df, impacted, cfg["llm"]["model"])
     digest = build_digest(events_df, impacted, summary, out_dir)
     if not impacted.empty:
