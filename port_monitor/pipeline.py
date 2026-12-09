@@ -61,7 +61,7 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
 
     # ---- impact + digest
     events_df = store.events_df(days=7)
-    schedule_path = schedule_path or str(Path(cfg["_root"]) / "sample_data" / "vessel_schedule.csv")
+    schedule_path = schedule_path or str(Path(cfg["_root"]) / cfg["pipeline"]["schedule_path"])
     schedule = load_schedule(schedule_path)
     impacted = find_impacted(events_df, schedule, cfg["pipeline"]["impact_horizon_days"])
     out_dir = str(Path(cfg["storage"]["sqlite_path"]).parent)

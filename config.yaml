@@ -12,6 +12,7 @@ pipeline:
   fetch_fulltext: false             # true = download article body (needs trafilatura)
   dedupe_window_hours: 72           # cluster same-event stories within this window
   impact_horizon_days: 10           # look at vessel calls due in the next N days
+  schedule_path: sample_data/vessel_schedule.csv   # vessel schedule CSV (relative to project root)
 
 storage:
   sqlite_path: output/port_monitor.db

@@ -12,6 +12,14 @@ from port_monitor.pipeline import run
 from port_monitor.store import Store
 
 st.set_page_config(page_title="ME Port Disruption Monitor", page_icon="⚓", layout="wide")
+# Streamlit Cloud: expose root-level secrets as env vars (normally automatic; this is a fallback)
+try:
+    for k, v in st.secrets.items():
+        if isinstance(v, str):
+            os.environ.setdefault(k, v)
+except Exception:  # no secrets.toml locally
+    pass
+
 cfg = load_config()
 SEV_RGB = {1: [107, 114, 128], 2: [37, 99, 235], 3: [217, 119, 6], 4: [220, 38, 38], 5: [127, 29, 29]}
 
@@ -34,16 +42,20 @@ with st.sidebar:
     min_sev = st.slider("Minimum severity", 1, 5, 2)
 
 events = Store(cfg["storage"]["sqlite_path"]).events_df(days=days)
-if events.empty:
-    st.info("No events yet. Click **Run pipeline now** in the sidebar.")
-    st.stop()
+if events.empty:  # fresh container (Streamlit Cloud storage is ephemeral): seed with demo data
+    with st.spinner("First load: running demo pipeline..."):
+        run(cfg, demo=True, use_llm=use_llm, send_alerts=False)
+    events = Store(cfg["storage"]["sqlite_path"]).events_df(days=days)
+    if events.empty:
+        st.info("No events found.")
+        st.stop()
 
 types = st.sidebar.multiselect("Event type", sorted(events["event_type"].unique()))
 view = events[events["severity"] >= min_sev]
 if types:
     view = view[view["event_type"].isin(types)]
 leaders = view.drop_duplicates("cluster_id")
-schedule = load_schedule(str(Path(cfg["_root"]) / "sample_data" / "vessel_schedule.csv"))
+schedule = load_schedule(str(Path(cfg["_root"]) / cfg["pipeline"]["schedule_path"]))
 impacted = find_impacted(view, schedule, cfg["pipeline"]["impact_horizon_days"])
 n_vessels, n_containers = exposure_totals(impacted)
 
