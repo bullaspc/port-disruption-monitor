@@ -14,6 +14,21 @@ from .models import Article
 log = logging.getLogger(__name__)
 UA = {"User-Agent": "port-disruption-monitor/0.1"}
 GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
+GNEWS_URL = "https://news.google.com/rss/search"
+
+
+def rss_feeds(cfg: dict) -> list[dict]:
+    """Direct RSS feeds plus generated Google News site-search feeds."""
+    feeds = list(cfg["sources"].get("rss", []))
+    gn = cfg["sources"].get("google_news", {})
+    if gn.get("enabled"):
+        days = max(1, round(cfg["pipeline"]["lookback_hours"] / 24))
+        for site in gn["sites"]:
+            params = {"q": f"site:{site['domain']} {gn['query']} when:{days}d",
+                      "hl": "en-US", "gl": "US", "ceid": "US:en"}
+            url = requests.Request("GET", GNEWS_URL, params=params).prepare().url
+            feeds.append({"name": f"{site['name']} (Google News)", "url": url, "google_news": True})
+    return feeds
 
 
 def _utc(dt: datetime) -> datetime:
@@ -41,8 +56,11 @@ def fetch_rss(feeds: list[dict], since: datetime, fetch_log: list | None = None)
             published = datetime(*ts[:6], tzinfo=timezone.utc) if ts else datetime.now(timezone.utc)
             if published < since:
                 continue
+            title = e.get("title", "").strip()
+            if feed.get("google_news"):  # Google News appends " - Outlet" to titles
+                title = title.rsplit(" - ", 1)[0]
             out.append(Article(
-                title=e.get("title", "").strip(),
+                title=title,
                 url=e.get("link", ""),
                 published=published,
                 source=feed["name"],
@@ -139,7 +157,7 @@ def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None) -> lis
                             "url": str(path.relative_to(cfg["_root"]))}, status="local file", items=len(arts))
         return arts
     since = datetime.now(timezone.utc) - timedelta(hours=cfg["pipeline"]["lookback_hours"])
-    articles = fetch_rss(cfg["sources"].get("rss", []), since, fetch_log)
+    articles = fetch_rss(rss_feeds(cfg), since, fetch_log)
     if cfg["sources"]["gdelt"]["enabled"]:
         articles += fetch_gdelt(cfg["ports"], cfg["chokepoints"],
                                 cfg["pipeline"]["lookback_hours"],

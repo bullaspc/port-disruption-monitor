@@ -35,6 +35,23 @@ sources:
       url: https://splash247.com/feed/
     - name: Hellenic Shipping News
       url: https://www.hellenicshippingnews.com/feed/
+    - name: Maritime Executive
+      url: https://maritime-executive.com/articles.rss
+    - name: Container News
+      url: https://container-news.com/feed/
+    - name: The Loadstar          # may block bots - check the Sources panel
+      url: https://theloadstar.com/feed/
+  # Outlets without a public RSS feed (Reuters, paywalled trade press): Google News search
+  # feeds restricted to each site. Titles + short snippet only. For production use of
+  # Reuters content, a Reuters Connect licence is the proper route.
+  google_news:
+    enabled: true
+    query: '(port OR shipping OR vessel OR tanker) ("Red Sea" OR Hormuz OR Suez OR "Gulf of Aden" OR "Persian Gulf" OR "Middle East" OR Dubai OR Jeddah OR Oman)'
+    sites:
+      - {name: Reuters, domain: reuters.com}
+      - {name: Lloyd's List, domain: lloydslist.com}
+      - {name: TradeWinds, domain: tradewindsnews.com}
+      - {name: JOC, domain: joc.com}
 
 # Words that indicate a shipping context (at least one required)
 context_keywords: [port, ports, shipping, vessel, vessels, ship, ships, container, containers,

@@ -10,7 +10,7 @@ from port_monitor.config import chokepoint_lookup, load_config, port_lookup
 from port_monitor.impact import exposed_vessels, find_impacted, load_schedule
 import json
 
-from port_monitor.ingest import gdelt_requests
+from port_monitor.ingest import gdelt_requests, rss_feeds
 from port_monitor.pipeline import run
 from port_monitor.report import build_digest, executive_summary, send_email, smtp_configured
 from port_monitor.store import Store
@@ -56,7 +56,8 @@ def show_sources():
                          column_config={"url": st.column_config.LinkColumn("url")},
                          hide_index=True, width="stretch")
         st.markdown("**Configured for live mode**")
-        configured = [{"type": "RSS", "name": f["name"], "url": f["url"]} for f in cfg["sources"].get("rss", [])]
+        configured = [{"type": "Google News" if f.get("google_news") else "RSS", "name": f["name"], "url": f["url"]}
+                      for f in rss_feeds(cfg)]
         if cfg["sources"]["gdelt"]["enabled"]:
             configured += [{"type": "GDELT", "name": label, "url": url} for label, url in
                            gdelt_requests(cfg["ports"], cfg["chokepoints"], cfg["pipeline"]["lookback_hours"],
