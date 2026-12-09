@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------
+# Middle East Port Disruption Monitor - configuration
+# ---------------------------------------------------------------
+
+llm:
+  model: claude-sonnet-5-5          # any Claude model string
+  max_workers: 4                    # parallel classification calls
+  min_confidence: 0.5               # below this, event is kept but not alerted
+
+pipeline:
+  lookback_hours: 24                # how far back to pull news
+  fetch_fulltext: false             # true = download article body (needs trafilatura)
+  dedupe_window_hours: 72           # cluster same-event stories within this window
+  impact_horizon_days: 10           # look at vessel calls due in the next N days
+
+storage:
+  sqlite_path: output/port_monitor.db
+  bigquery:
+    enabled: false
+    table: my-project.port_ops.port_disruptions   # project.dataset.table
+
+alerts:
+  severity_threshold: 4             # immediate alert at or above this severity
+  teams_webhook_env: TEAMS_WEBHOOK_URL   # env var holding a Teams Workflows webhook URL
+
+sources:
+  gdelt:
+    enabled: true
+    ports_per_query: 6              # GDELT limits query length; ports are batched
+  rss:
+    - name: gCaptain
+      url: https://gcaptain.com/feed/
+    - name: Splash247
+      url: https://splash247.com/feed/
+    - name: Hellenic Shipping News
+      url: https://www.hellenicshippingnews.com/feed/
+
+# Words that indicate a shipping context (at least one required)
+context_keywords: [port, ports, shipping, vessel, vessels, ship, ships, container, containers,
+  terminal, cargo, berth, berthing, tanker, maritime, strait, canal, harbour, harbor,
+  carrier, carriers, freight, dockworkers, mariners, seafarers, transit, transits]
+
+# Words that indicate a disruption (at least one required)
+disruption_keywords: [strike, strikes, closure, closed, closes, suspend, suspended, suspension,
+  halt, halted, halts, delay, delays, delayed, congestion, congested, attack, attacks,
+  attacked, missile, drone, drones, explosion, fire, collision, grounding, grounded,
+  storm, cyclone, fog, sandstorm, shamal, flood, sanctions, blockade, seized, seizure,
+  diverted, divert, rerouting, reroute, disruption, disrupted, outage, cyberattack,
+  jamming, interference, advisory, warning, protest, shutdown, waiting, backlog, resumes]
+
+# Gazetteer: ports (UN/LOCODE) and aliases used for matching
+ports:
+  - {unlocode: AEJEA, name: Jebel Ali, country: UAE, lat: 25.011, lon: 55.061, aliases: [Jebel Ali Port, Port of Jebel Ali]}
+  - {unlocode: AEKHL, name: Khalifa Port, country: UAE, lat: 24.809, lon: 54.646, aliases: [Khalifa Port Abu Dhabi]}
+  - {unlocode: AEFJR, name: Fujairah, country: UAE, lat: 25.167, lon: 56.367, aliases: [Port of Fujairah]}
+  - {unlocode: AEKLF, name: Khor Fakkan, country: UAE, lat: 25.350, lon: 56.367, aliases: [Khorfakkan]}
+  - {unlocode: SADMM, name: Dammam, country: Saudi Arabia, lat: 26.500, lon: 50.200, aliases: [King Abdulaziz Port, Port of Dammam]}
+  - {unlocode: SAJED, name: Jeddah, country: Saudi Arabia, lat: 21.467, lon: 39.167, aliases: [Jeddah Islamic Port, Port of Jeddah]}
+  - {unlocode: SAKAC, name: King Abdullah Port, country: Saudi Arabia, lat: 22.517, lon: 39.083, aliases: [KAP Rabigh]}
+  - {unlocode: OMSLL, name: Salalah, country: Oman, lat: 16.950, lon: 54.000, aliases: [Port of Salalah]}
+  - {unlocode: OMSOH, name: Sohar, country: Oman, lat: 24.500, lon: 56.633, aliases: [Port of Sohar]}
+  - {unlocode: OMDQM, name: Duqm, country: Oman, lat: 19.667, lon: 57.700, aliases: [Port of Duqm]}
+  - {unlocode: QAHMD, name: Hamad Port, country: Qatar, lat: 25.000, lon: 51.617, aliases: [Hamad port Qatar]}
+  - {unlocode: KWSWK, name: Shuwaikh, country: Kuwait, lat: 29.350, lon: 47.933, aliases: [Shuwaikh Port]}
+  - {unlocode: BHKBS, name: Khalifa Bin Salman Port, country: Bahrain, lat: 26.200, lon: 50.700, aliases: [KBSP]}
+  - {unlocode: IQUQR, name: Umm Qasr, country: Iraq, lat: 30.033, lon: 47.950, aliases: [Umm Qasr Port]}
+  - {unlocode: IRBND, name: Bandar Abbas, country: Iran, lat: 27.100, lon: 56.067, aliases: [Shahid Rajaee]}
+  - {unlocode: JOAQJ, name: Aqaba, country: Jordan, lat: 29.517, lon: 35.000, aliases: [Port of Aqaba]}
+  - {unlocode: ILHFA, name: Haifa, country: Israel, lat: 32.817, lon: 35.000, aliases: [Haifa Port, Port of Haifa]}
+  - {unlocode: ILASH, name: Ashdod, country: Israel, lat: 31.817, lon: 34.650, aliases: [Ashdod Port, Port of Ashdod]}
+  - {unlocode: EGPSD, name: Port Said, country: Egypt, lat: 31.250, lon: 32.300, aliases: [East Port Said, SCCT]}
+  - {unlocode: YEHOD, name: Hodeidah, country: Yemen, lat: 14.800, lon: 42.950, aliases: [Hodeida, Hudaydah]}
+  - {unlocode: YEADE, name: Port of Aden, country: Yemen, lat: 12.800, lon: 44.917, aliases: [Aden port]}
+
+chokepoints:
+  - {name: Strait of Hormuz, lat: 26.567, lon: 56.250, aliases: [Hormuz]}
+  - {name: Bab el-Mandeb, lat: 12.583, lon: 43.333, aliases: [Bab al-Mandab, Bab-el-Mandeb]}
+  - {name: Red Sea, lat: 20.000, lon: 38.500, aliases: []}
+  - {name: Gulf of Aden, lat: 12.500, lon: 47.000, aliases: []}
+  - {name: Suez Canal, lat: 30.500, lon: 32.350, aliases: [Suez]}

@@ -1,0 +1,88 @@
+# ⚓ Middle East Port Disruption Monitor
+
+Daily agent that scans maritime news for disruptions at Middle East ports and chokepoints
+(Hormuz, Bab el-Mandeb, Red Sea, Gulf of Aden, Suez), classifies them with Claude, and
+**joins them with the vessel schedule** to show which calls and containers are exposed.
+
+```
+RSS + GDELT ──► gazetteer pre-filter ──► dedupe ──► Claude (tool-use JSON) ──► SQLite / BigQuery
+                (place + shipping +        (URL hash,                              │
+                 disruption keywords)       title clusters)                        ▼
+                                                    vessel schedule ──► exposure join ──► HTML digest
+                                                                                      ├─► Teams alert (S≥4)
+                                                                                      └─► Streamlit dashboard
+```
+
+## Quick start (demo — no internet, no API key needed)
+
+```bash
+python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python run.py --demo --no-llm --reset                   # rule-based classifier, sample news
+streamlit run app.py                                    # dashboard at http://localhost:8501
+```
+
+The demo uses 12 **fictional** articles in `sample_data/articles.json` (including a duplicate
+and 2 irrelevant items that get filtered out). It also uses a fictional schedule of 15 vessel calls in
+`sample_data/vessel_schedule.csv`. Dates are relative, so the demo always looks current.
+
+## With Claude
+
+```bash
+cp .env.example .env          # set ANTHROPIC_API_KEY
+python run.py --demo --reset  # sample news, Claude classification + executive summary
+python run.py                 # live: RSS feeds + GDELT, last 24h
+```
+
+Claude is forced to answer via a `record_disruption` tool with a fixed JSON schema. The fields are
+relevant, port, chokepoint, event_type, severity 1-5, status, duration, operational impact and
+confidence. This makes the output always parseable. The severity rubric is in `port_monitor/classify.py`.
+
+## Demo script (5 min)
+
+1. `python run.py --demo --reset` → show the run summary: 12 collected → 10 candidates → 9 distinct events.
+2. `streamlit run app.py` → map, KPIs, events table, **exposed vessel calls** (the money slide).
+3. Open the "audit trail" expander → the two Jebel Ali stories share one `cluster_id`, so you get one alert, not two.
+4. Open `output/digest_YYYYMMDD.html` → the daily email/Teams digest.
+5. Click **Run pipeline now** again → 0 new items, because already-seen articles are never re-classified (cost control).
+
+## Using your own data
+
+| What | How |
+|---|---|
+| Vessel schedule | `python run.py --schedule my_schedule.csv`. Columns: `vessel, voyage, service, port_unlocode, port_name, eta, containers, teu, transits` (transits = `;`-separated chokepoints on the inbound leg). Export it from SQL Server or BigQuery. |
+| Ports | Add or remove ports in `config.yaml → ports` (UN/LOCODE + aliases). |
+| Storage | `storage.bigquery.enabled: true` + `table`. Uses your default GCP credentials. |
+| Alerts | Teams channel → Workflows → *Post to a channel when a webhook request is received* → put the URL in `TEAMS_WEBHOOK_URL`. |
+| Sources | Add RSS feeds in `config.yaml → sources.rss`. Verify feed URLs from your network. |
+
+## Scheduling
+
+- **Windows Task Scheduler:** run `python run.py` daily at 07:00 with the project folder as the working directory.
+- **Linux cron:** `0 7 * * * cd /path/port_monitor && .venv/bin/python run.py >> output/run.log 2>&1`
+- **GCP:** containerise and run on Cloud Run Jobs + Cloud Scheduler.
+
+## Notes / limits
+
+- GDELT returns titles only. Set `pipeline.fetch_fulltext: true` and `pip install trafilatura` for article bodies (better classification).
+- Behind a corporate proxy, set `HTTPS_PROXY` in `.env`.
+- Security advisories (UKMTO, JMIC, MARAD) are the highest-signal sources but have no stable RSS. Add them as a scraper or a manual feed.
+- The heuristic classifier is a demo fallback only. Use Claude for real assessments.
+- Tests: `pip install pytest && python -m pytest -q`
+
+## Layout
+
+```
+run.py                 CLI
+app.py                 Streamlit dashboard
+config.yaml            ports, chokepoints, keywords, sources, thresholds
+port_monitor/
+  ingest.py            RSS, GDELT, sample loader, optional full-text
+  filters.py           gazetteer pre-filter
+  dedupe.py            exact + near-duplicate clustering
+  classify.py          Claude tool-use classifier + heuristic fallback
+  store.py             SQLite (+ BigQuery writer)
+  impact.py            event × schedule exposure join
+  report.py            HTML digest, executive summary, Teams card
+  pipeline.py          orchestration
+```

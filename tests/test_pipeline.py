@@ -1,0 +1,69 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from port_monitor.classify import ClaudeClassifier, HeuristicClassifier
+from port_monitor.config import load_config
+from port_monitor.dedupe import assign_cluster
+from port_monitor.filters import Gazetteer
+from port_monitor.models import Article
+from port_monitor.pipeline import run
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    c = load_config()
+    c["storage"]["sqlite_path"] = str(tmp_path / "test.db")
+    return c
+
+
+def art(title, text=""):
+    return Article(title=title, url=f"https://x/{hash(title)}", published=datetime.now(timezone.utc),
+                   source="t", text=text)
+
+
+def test_filter_keeps_disruption_and_drops_noise(cfg):
+    gz = Gazetteer(cfg)
+    assert gz.is_candidate(art("Fire halts operations at Jebel Ali container terminal"))
+    assert not gz.is_candidate(art("Hamad Port reports record container volumes"))      # no disruption
+    assert not gz.is_candidate(art("Haifa startup expects delays in hiring"))            # no shipping context
+    a = art("Drone attacks near Bab el-Mandeb")                                          # chokepoint = context
+    assert gz.is_candidate(a) and a.matched_chokepoints == ["Bab el-Mandeb"]
+
+
+def test_cluster_near_duplicates():
+    first = {"uid": "a", "cluster_id": "a", "port_unlocode": "AEJEA", "chokepoint": None,
+             "event_type": "accident", "title": "Jebel Ali terminal suspended after fire at container yard"}
+    dup = {"uid": "b", "port_unlocode": "AEJEA", "chokepoint": None, "event_type": "accident",
+           "title": "Fire halts operations at Jebel Ali container terminal"}
+    other = {**dup, "uid": "c", "port_unlocode": "SAJED"}
+    assert assign_cluster(dup, [first]) == "a"
+    assert assign_cluster(other, [first]) == "c"
+
+
+def test_claude_classifier_parses_tool_call(cfg, monkeypatch):
+    payload = {"relevant": True, "port_unlocode": "AEJEA", "chokepoint": None, "event_type": "accident",
+               "severity": 4, "status": "ongoing", "expected_duration_days": 2,
+               "operational_impact": "Berthing halted 48h.", "summary": "Yard fire.", "confidence": 0.9}
+    fake = SimpleNamespace(messages=SimpleNamespace(create=lambda **kw: SimpleNamespace(
+        content=[SimpleNamespace(type="tool_use", input=payload)])))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    clf = ClaudeClassifier(cfg)
+    clf.client = fake
+    a = Gazetteer(cfg).tag(art("Fire at Jebel Ali terminal"))
+    assert clf(a)["severity"] == 4
+
+
+def test_demo_run_end_to_end(cfg, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    stats = run(cfg, demo=True, use_llm=False, send_alerts=False)
+    assert stats["candidates"] == 10 and stats["distinct_new"] == 9
+    assert stats["impacted_calls"] > 0
+    # second run: everything already seen
+    assert run(cfg, demo=True, use_llm=False, send_alerts=False)["relevant_new"] == 0
+
+
+def test_heuristic_resolved_is_low_severity(cfg):
+    a = Gazetteer(cfg).tag(art("Aqaba port resumes normal operations after weekend closure"))
+    assert HeuristicClassifier(cfg)(a)["severity"] == 1

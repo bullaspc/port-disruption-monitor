@@ -1,0 +1,11 @@
+anthropic>=0.40
+feedparser>=6.0
+requests>=2.31
+pyyaml>=6.0
+pandas>=2.0
+streamlit>=1.46
+python-dotenv>=1.0
+# optional
+# trafilatura>=1.8           # full-text article extraction (pipeline.fetch_fulltext: true)
+# google-cloud-bigquery>=3.0 # storage.bigquery.enabled: true
+# pytest                     # tests
