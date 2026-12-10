@@ -140,34 +140,47 @@ m = m.dropna(subset=["lat"])
 m["color"] = m["severity"].map(SEV_RGB)
 m["radius"] = m["severity"] * 25000
 m["place"] = m["port_name"].fillna(m["chokepoint"])
-st.pydeck_chart(pdk.Deck(
-    map_style=None,
-    initial_view_state=pdk.ViewState(latitude=23, longitude=46, zoom=3.6),
-    layers=[pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "radius", "place", "title", "severity"]],
-                      get_position="[lon, lat]", get_fill_color="color", get_radius="radius",
-                      opacity=0.6, pickable=True)],
-    tooltip={"text": "{place} · S{severity}\n{title}"}), height=420)
+view_state = pdk.ViewState(latitude=23, longitude=46, zoom=3.6)
+if len(m) > 1:  # centre and zoom on the events shown
+    view_state = pdk.data_utils.compute_view(m[["lon", "lat"]], view_proportion=1)
+    view_state.zoom = min(view_state.zoom - 0.4, 6)  # margin so edge markers are not clipped
+elif len(m) == 1:
+    view_state = pdk.ViewState(latitude=m["lat"].iloc[0], longitude=m["lon"].iloc[0], zoom=5)
+_, map_col, _ = st.columns([1, 3, 1])
+with map_col:
+    st.pydeck_chart(pdk.Deck(
+        map_style=None,
+        initial_view_state=view_state,
+        layers=[pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "radius", "place", "title", "severity"]],
+                          get_position="[lon, lat]", get_fill_color="color", get_radius="radius",
+                          opacity=0.6, pickable=True)],
+        tooltip={"text": "{place} · S{severity}\n{title}"}), height=300)
 
 # ---------------------------------------------------------------- tables
-left, right = st.columns([3, 2])
-with left:
-    st.subheader("Events")
-    st.dataframe(
-        leaders.assign(location=leaders["port_name"].fillna(leaders["chokepoint"]))[
-            ["severity", "location", "event_type", "status", "title", "operational_impact", "published", "url"]],
-        column_config={"url": st.column_config.LinkColumn("source", display_text="open"),
-                       "severity": st.column_config.NumberColumn(format="S%d"),
-                       "published": st.column_config.DatetimeColumn(format="DD MMM HH:mm")},
-        hide_index=True, width="stretch")
-with right:
-    st.subheader("Exposed vessel calls")
-    if impacted.empty:
-        st.write("No scheduled calls exposed.")
-    else:
-        st.dataframe(impacted[["severity", "vessel", "voyage", "port_name", "eta", "exposure"]],
-                     column_config={"eta": st.column_config.DatetimeColumn(format="DD MMM"),
-                                    "severity": st.column_config.NumberColumn(format="S%d")},
-                     hide_index=True, width="stretch")
+def full_height(n_rows: int) -> int:
+    """Table height that shows every row, so the table itself never scrolls."""
+    return (n_rows + 1) * 35 + 3
+
+
+st.subheader("Events")
+st.dataframe(
+    leaders.assign(location=leaders["port_name"].fillna(leaders["chokepoint"]))[
+        ["severity", "location", "event_type", "status", "title", "operational_impact", "published", "url"]],
+    column_config={"url": st.column_config.LinkColumn("source", display_text="open"),
+                   "severity": st.column_config.NumberColumn(format="S%d", width="small"),
+                   "title": st.column_config.TextColumn(width="medium"),
+                   "operational_impact": st.column_config.TextColumn(width="medium"),
+                   "published": st.column_config.DatetimeColumn(format="DD MMM HH:mm")},
+    hide_index=True, width="stretch", height=full_height(len(leaders)))
+
+st.subheader("Exposed vessel calls")
+if impacted.empty:
+    st.write("No scheduled calls exposed.")
+else:
+    st.dataframe(impacted[["severity", "vessel", "voyage", "port_name", "eta", "exposure"]],
+                 column_config={"eta": st.column_config.DatetimeColumn(format="DD MMM"),
+                                "severity": st.column_config.NumberColumn(format="S%d")},
+                 hide_index=True, width="stretch", height=full_height(len(impacted)))
 
 with st.expander("All items incl. duplicates (audit trail)"):
     st.dataframe(view[["cluster_id", "uid", "source", "title", "severity", "confidence", "classifier"]],
