@@ -156,6 +156,73 @@ def fetch_gdelt(cfg: dict, fetch_log: list | None = None) -> list[Article]:
     return out
 
 
+# ---------------------------------------------------------------- UKMTO (official)
+BROWSER_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+              "Origin": "https://www.ukmto.org", "Referer": "https://www.ukmto.org/"}
+
+
+def _km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    from math import asin, cos, radians, sin, sqrt
+    dlat, dlon = radians(lat2 - lat1), radians(lon2 - lon1)
+    a = sin(dlat / 2) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
+    return 6371 * 2 * asin(sqrt(a))
+
+
+def nearest_place(cfg: dict, lat: float, lon: float, radius_km: float) -> str | None:
+    """Name of the closest configured port/chokepoint within radius_km, else None."""
+    best = min(((_km(lat, lon, x["lat"], x["lon"]), x["name"]) for x in [*cfg["ports"], *cfg["chokepoints"]]),
+               default=None)
+    return best[1] if best and best[0] <= radius_km else None
+
+
+def parse_ukmto(rows: list[dict], cfg: dict, since: datetime) -> list[Article]:
+    radius = cfg["sources"]["ukmto"].get("radius_km", 300)
+    out = []
+    for r in rows:
+        try:
+            created = datetime.fromisoformat(r["utcDateCreated"].replace("Z", "+00:00"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if created < since:   # advisories can be issued after the incident: filter on issue time
+            continue
+        lat, lon = r.get("locationLatitude"), r.get("locationLongitude")
+        near = nearest_place(cfg, lat, lon, radius) if lat is not None and lon is not None else None
+        place = (r.get("place") or "").strip()
+        vessel = (r.get("vesselType") or "").strip()
+        title = f"UKMTO {r.get('incidentTypeName', 'incident')}: {vessel + ' near ' if vessel else ''}{place or near or ''}"
+        details = (r.get("otherDetails") or "").replace("\r\n", "\n").strip()
+        text = "\n".join(x for x in [
+            f"Official UKMTO maritime security incident #{r.get('incidentNumber')} "
+            f"(level {r.get('incidentTypeLevel')}, {r.get('incidentTypeName')}).",
+            f"Location: {place} ({lat}, {lon})" + (f", nearest monitored location: {near}." if near else "."),
+            details] if x)
+        url = r.get("pdf") or f"https://www.ukmto.org/maritime-security-alerts#{r.get('sitecoreId', '')}"
+        out.append(Article(title=title.strip(), url=url, published=created, source="UKMTO", text=text,
+                           query_qualified=True))   # official incident = shipping disruption by definition
+    return out
+
+
+def fetch_ukmto(cfg: dict, since: datetime, fetch_log: list | None = None) -> list[Article]:
+    """UKMTO incidents from the JSON API behind ukmto.org. Cloudflare blocks most data-centre IPs,
+    so this usually works only from an office/home network; failures are logged, not fatal."""
+    url = cfg["sources"]["ukmto"]["url"]
+    entry = {"type": "Official", "name": "UKMTO incidents", "url": url}
+    try:
+        r = requests.get(url, headers=BROWSER_UA, timeout=30)
+        r.raise_for_status()
+        rows = r.json()
+    except Exception as e:
+        status = f"HTTP {e.response.status_code}" if getattr(e, "response", None) is not None else f"error: {e}"
+        log.warning("UKMTO failed: %s", status)
+        _record(fetch_log, entry, status=status[:120], items=0)
+        return []
+    arts = parse_ukmto(rows if isinstance(rows, list) else [], cfg, since)
+    _record(fetch_log, entry, status=f"HTTP {r.status_code}", items=len(arts))
+    log.info("UKMTO -> %d incidents in window (%d total)", len(arts), len(rows))
+    return arts
+
+
 # ---------------------------------------------------------------- full text (optional)
 def enrich_fulltext(articles: list[Article]) -> None:
     try:
@@ -192,6 +259,8 @@ def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None) -> lis
         return arts
     since = datetime.now(timezone.utc) - timedelta(hours=cfg["pipeline"]["lookback_hours"])
     articles = fetch_rss(rss_feeds(cfg), since, fetch_log)
+    if cfg["sources"].get("ukmto", {}).get("enabled"):
+        articles += fetch_ukmto(cfg, since, fetch_log)
     if cfg["sources"]["gdelt"]["enabled"]:
         articles += fetch_gdelt(cfg, fetch_log)
     return articles

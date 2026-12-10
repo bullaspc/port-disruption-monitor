@@ -55,7 +55,7 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 | Storage | `storage.bigquery.enabled: true` + `table`. Uses your default GCP credentials. |
 | Email | Dashboard → "📧 Email this digest". Add `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` (+ optional `EMAIL_FROM`, `EMAIL_TO`) to `.env` or the Streamlit Cloud secrets. |
 | Alerts | Teams channel → Workflows → *Post to a channel when a webhook request is received* → put the URL in `TEAMS_WEBHOOK_URL`. |
-| Sources | Direct RSS feeds in `config.yaml → sources.rss`; outlets without RSS (Reuters, Lloyd's List, TradeWinds, JOC) via `sources.google_news.sites` × `queries` (plus an open-web run of each query, and open-web-only `open_web_queries` for official UKMTO/JMIC/MARAD advisories); GDELT batches port names + aliases filtered by GKG `themes`. The dashboard's "Sources searched" panel shows each feed's status. |
+| Sources | Direct RSS feeds in `config.yaml → sources.rss`; outlets without RSS (Reuters, Lloyd's List, TradeWinds, JOC) via `sources.google_news.sites` × `queries` (plus an open-web run of each query, and open-web-only `open_web_queries` for official UKMTO/JMIC/MARAD advisories); official UKMTO incidents straight from its JSON API (`sources.ukmto`, often blocked by Cloudflare on cloud hosts); GDELT batches port names + aliases filtered by GKG `themes`. The dashboard's "Sources searched" panel shows each feed's status. |
 
 ## Scheduling
 

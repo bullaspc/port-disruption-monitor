@@ -58,6 +58,8 @@ def show_sources():
         st.markdown("**Configured for live mode**")
         configured = [{"type": "Google News" if f.get("google_news") else "RSS", "name": f["name"], "url": f["url"]}
                       for f in rss_feeds(cfg)]
+        if cfg["sources"].get("ukmto", {}).get("enabled"):
+            configured.append({"type": "Official", "name": "UKMTO incidents", "url": cfg["sources"]["ukmto"]["url"]})
         if cfg["sources"]["gdelt"]["enabled"]:
             configured += [{"type": "GDELT", "name": label, "url": url} for label, url in
                            gdelt_requests(cfg)]

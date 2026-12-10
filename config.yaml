@@ -35,6 +35,13 @@ sources:
     # Non-English titles come back untranslated, so the place-name filter only works for
     # languages your gazetteer aliases cover. Empty list = all languages.
     languages: [english]
+  # Official UKMTO incidents (JSON API behind ukmto.org/maritime-security-alerts).
+  # Cloudflare blocks most cloud/data-centre IPs (e.g. Streamlit Cloud): expect HTTP 403 there;
+  # works from an office/home network. The Google News "Official advisories" query is the backup.
+  ukmto:
+    enabled: true
+    url: https://sccd.royalnavy.mod.uk/api/ukmto/all
+    radius_km: 300                  # tag incidents with the nearest port/chokepoint within this distance
   rss:
     - name: gCaptain
       url: https://gcaptain.com/feed/

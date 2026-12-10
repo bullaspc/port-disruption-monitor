@@ -29,7 +29,7 @@ class Gazetteer:
         self.tag(a)
         blob = f"{a.title}\n{a.text}"
         has_place = bool(a.matched_ports or a.matched_chokepoints)
-        if a.query_qualified:  # e.g. GDELT: title only, context/disruption checked by the query
+        if a.query_qualified:  # GDELT/UKMTO: context/disruption guaranteed by the source
             return has_place
         # a chokepoint mention is already a shipping context
         has_context = bool(a.matched_chokepoints) or bool(self.context.search(blob))

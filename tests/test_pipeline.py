@@ -118,3 +118,41 @@ def test_official_advisories_feed_and_filter(cfg):
     assert len(adv) == 1 and "UKMTO" in adv[0]["url"] and "site%3A" not in adv[0]["url"]
     # UKMTO itself counts as shipping context
     assert Gazetteer(cfg).is_candidate(art("UKMTO reports explosion near Hodeidah"))
+
+
+UKMTO_ROW = {  # shape of https://sccd.royalnavy.mod.uk/api/ukmto/all
+    "incidentIssuer": "UKMTO", "incidentNumber": 1, "sitecoreId": "68dea391-d20c-485f-9f86-e290c118f993",
+    "utcDateCreated": "2026-02-03T11:16:51Z", "utcDateOfIncident": "2026-02-03T11:11:00Z",
+    "pinColour": "Yellow", "incidentTypeName": "Suspicious Activity", "incidentTypeLevel": 1,
+    "locationLatitude": 26.6, "locationLongitude": 56.516666666666666, "region": "IO",
+    "place": "Strait of Hormuz", "vesselName": ".", "vesselType": "Tanker ",
+    "otherDetails": "UKMTO ADVISORY 001-26- SUSPICIOUS ACTIVITY\r\nReport Date: 03 Feb 2026",
+    "pdf": "https://www.ukmto.org/-/media/ukmto/products/20260203-ukmto-_advisory_001.pdf",
+    "reportingArea": "UKMTO VRA",
+}
+
+
+def test_ukmto_parse_and_filter(cfg):
+    from port_monitor.ingest import parse_ukmto
+    since = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    far = {**UKMTO_ROW, "sitecoreId": "x", "pdf": None, "place": "Gulf of Guinea",
+           "locationLatitude": 3.0, "locationLongitude": 5.0}
+    old = {**UKMTO_ROW, "utcDateCreated": "2026-01-01T00:00:00Z"}
+    arts = parse_ukmto([UKMTO_ROW, far, old], cfg, since)
+    assert len(arts) == 2                                   # 'old' is before the look-back
+    a = arts[0]
+    assert a.title == "UKMTO Suspicious Activity: Tanker near Strait of Hormuz"
+    assert a.url.endswith(".pdf") and a.source == "UKMTO" and "ADVISORY 001-26" in a.text
+    gz = Gazetteer(cfg)
+    assert gz.is_candidate(a) and a.matched_chokepoints == ["Strait of Hormuz"]
+    assert not gz.is_candidate(arts[1])                     # outside the monitored region
+
+
+def test_ukmto_blocked_is_logged_not_fatal(cfg, monkeypatch):
+    import requests
+    from port_monitor import ingest
+    resp = requests.Response(); resp.status_code = 403
+    monkeypatch.setattr(ingest.requests, "get", lambda *a, **k: resp)
+    log = []
+    assert ingest.fetch_ukmto(cfg, datetime.now(timezone.utc), log) == []
+    assert log[0]["status"] == "HTTP 403" and log[0]["type"] == "Official"
