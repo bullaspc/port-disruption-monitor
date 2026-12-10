@@ -252,3 +252,10 @@ def test_cyclone_feed_down_keeps_run_going(cfg, monkeypatch):
     monkeypatch.setattr(weather, "fetch_cyclones", boom)
     storms, calls, note = pipeline._cyclones(cfg, None, 10, demo=False)
     assert storms is None and "unavailable" in note
+
+
+def test_weather_emoji():
+    from port_monitor.weather import weather_emoji
+    assert weather_emoji(0) == "☀️" and weather_emoji(95) == "⛈️" and weather_emoji(63) == "🌧️"
+    assert weather_emoji(0, visibility_km=1.0) == "🌫️"      # clear sky but dust/haze
+    assert weather_emoji(None) == "❔"

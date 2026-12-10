@@ -1,6 +1,8 @@
 """Streamlit dashboard:  streamlit run app.py"""
+import html
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
 import pydeck as pdk
@@ -163,6 +165,16 @@ WX_RGB = {"ok": [22, 163, 74], "watch": [245, 158, 11], "warning": [220, 38, 38]
 TC_RGB = {"Green": [22, 163, 74], "Orange": [249, 115, 22], "Red": [185, 28, 28]}
 
 
+def emoji_icon(emoji: str, label: str) -> dict:
+    """Emoji + temperature as one inline SVG: deck.gl text layers cannot draw colour emoji or '°'."""
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="104">'
+           f'<text x="32" y="46" font-size="40" text-anchor="middle">{emoji}</text>'
+           '<text x="32" y="96" font-size="24" font-weight="700" font-family="Arial,sans-serif" '
+           'text-anchor="middle" fill="#0f172a" stroke="#fff" stroke-width="5" paint-order="stroke">'
+           f'{html.escape(label)}</text></svg>')
+    return {"url": "data:image/svg+xml;charset=utf-8," + quote(svg), "width": 64, "height": 104, "anchorY": 32}
+
+
 @st.cache_data(ttl=WX_TTL, show_spinner=False)
 def port_weather():
     """(DataFrame, error). Failures are cached too, so a dead API does not slow every rerun."""
@@ -208,15 +220,17 @@ layers.append(pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "radius", 
 if not wx.empty:
     w = wx.copy()
     w["color"] = w["risk"].map(WX_RGB)
-    w["label"] = w["wind_kn"].round().astype("Int64").astype(str) + " kn"
-    w["tip"] = (w["name"] + " · " + w["conditions"] + "\nWind " + w["wind_kn"].astype(str) + " kn, gusts "
-                + w["gust_kn"].astype(str) + " kn · waves " + w["wave_m"].astype(str) + " m · vis "
-                + w["visibility_km"].astype(str) + " km · " + w["temp_c"].astype(str) + "°C")
-    layers.append(pdk.Layer("ScatterplotLayer", w, get_position="[lon, lat]", get_fill_color="color",
-                            get_radius=1, radius_min_pixels=6, radius_max_pixels=6, stroked=True, get_line_color=[255, 255, 255],
-                            line_width_min_pixels=1, pickable=True))
-    layers.append(pdk.Layer("TextLayer", w, get_position="[lon, lat]", get_text="label", get_size=11,
-                            get_color=[30, 41, 59], get_pixel_offset=[0, -14]))
+    w["label"] = w["temp_c"].round().astype("Int64").astype(str) + "°C"
+    w["icon"] = [emoji_icon(e, t) for e, t in zip(w["emoji"], w["label"])]
+    w["tip"] = (w["emoji"] + " " + w["name"] + " · " + w["conditions"] + " · " + w["temp_c"].astype(str) + "°C"
+                + "\nWind " + w["wind_kn"].astype(str) + " kn, gusts " + w["gust_kn"].astype(str)
+                + " kn · waves " + w["wave_m"].astype(str) + " m · vis " + w["visibility_km"].astype(str) + " km")
+    # risk ring behind the emoji: green ok / amber watch / red warning
+    layers.append(pdk.Layer("ScatterplotLayer", w, get_position="[lon, lat]", get_fill_color=[255, 255, 255, 200],
+                            get_radius=1, radius_min_pixels=13, radius_max_pixels=13, stroked=True,
+                            get_line_color="color", line_width_min_pixels=2.5, pickable=True))
+    layers.append(pdk.Layer("IconLayer", w, get_position="[lon, lat]", get_icon="icon", get_size=1,
+                            size_min_pixels=34, size_max_pixels=34, pickable=True))
 
 if not tc.empty:
     t = tc.copy()
@@ -234,7 +248,8 @@ with map_col:
     st.pydeck_chart(pdk.Deck(map_style=None, initial_view_state=view_state, layers=layers,
                              tooltip={"text": "{tip}"}), height=300)
     if show_wx:
-        st.caption("Port dots: live weather (green ok · amber watch · red warning), label = wind in knots. "
+        st.caption("Ports: live weather and temperature; ring = green ok · amber watch · red warning "
+                   "(wind, waves, visibility — hover for details). "
                    "Source: Open-Meteo." + (f" ⚠️ Weather unavailable: {wx_err}" if wx_err else ""))
 
 if show_tc:
@@ -259,8 +274,8 @@ if show_wx and not wx.empty:
     with st.expander(f"🌤️ Port weather now — {int((wx['risk'] != 'ok').sum())} port(s) on watch/warning"):
         order = {"warning": 0, "watch": 1, "ok": 2}
         st.dataframe(wx.sort_values("risk", key=lambda s: s.map(order))[
-                         ["risk", "name", "conditions", "wind_kn", "gust_kn", "wind_dir", "wave_m",
-                          "visibility_km", "temp_c", "observed"]],
+                         ["risk", "emoji", "name", "conditions", "temp_c", "wind_kn", "gust_kn", "wind_dir", "wave_m",
+                          "visibility_km", "observed"]],
                      hide_index=True, width="stretch")
 
 # ---------------------------------------------------------------- tables

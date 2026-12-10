@@ -23,6 +23,26 @@ WMO = {0: "Clear", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast", 45: "Fo
        82: "Violent rain showers", 85: "Snow showers", 86: "Snow showers", 95: "Thunderstorm",
        96: "Thunderstorm, hail", 99: "Thunderstorm, heavy hail"}
 
+
+
+def weather_emoji(code, visibility_km=None) -> str:
+    """One emoji per WMO code; low visibility without rain/fog code = dust or haze (common in the Gulf)."""
+    if code is None or pd.isna(code):
+        return "❔"
+    code = int(code)
+    if code >= 95:
+        return "⛈️"
+    if code in (71, 73, 75, 77, 85, 86):
+        return "❄️"
+    if code in (80, 81, 82):
+        return "🌦️"
+    if 51 <= code <= 67:
+        return "🌧️"
+    if code in (45, 48) or (visibility_km is not None and not pd.isna(visibility_km) and visibility_km < 2):
+        return "🌫️"
+    return {0: "☀️", 1: "🌤️", 2: "⛅", 3: "☁️"}.get(code, "🌡️")
+
+
 DEFAULT_THRESHOLDS = {
     "watch": {"wind_kn": 22, "gust_kn": 30, "wave_m": 2.0, "visibility_km": 2.0},
     "warning": {"wind_kn": 34, "gust_kn": 41, "wave_m": 3.5, "visibility_km": 0.5},
@@ -71,6 +91,7 @@ def fetch_port_weather(places: list[dict], thresholds: dict | None = None, timeo
         })
     df = pd.DataFrame(rows)
     df["risk"] = df.apply(lambda r: weather_risk(r, thresholds or DEFAULT_THRESHOLDS), axis=1)
+    df["emoji"] = [weather_emoji(c, v) for c, v in zip(df["weather_code"], df["visibility_km"])]
     return df
 
 
