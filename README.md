@@ -55,6 +55,7 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 | Storage | `storage.bigquery.enabled: true` + `table`. Uses your default GCP credentials. |
 | Email | Dashboard → "📧 Email this digest". Add `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` (+ optional `EMAIL_FROM`, `EMAIL_TO`) to `.env` or the Streamlit Cloud secrets. |
 | Alerts | Teams channel → Workflows → *Post to a channel when a webhook request is received* → put the URL in `TEAMS_WEBHOOK_URL`. |
+| Weather & cyclones | Live, no API key. Port dots on the map show current wind (kn), gusts, waves, visibility from [Open-Meteo](https://open-meteo.com), coloured ok / watch / warning by `config.yaml → weather.thresholds`. Active tropical cyclones worldwide come from [GDACS](https://www.gdacs.org) with their track and forecast cone; storms within `weather.cyclones.alert_radius_km` of a port get a red banner. Refreshed every `weather.refresh_minutes`; toggles in the sidebar. |
 | Sources | Direct RSS feeds in `config.yaml → sources.rss`; outlets without RSS (Reuters, Lloyd's List, TradeWinds, JOC) via `sources.google_news.sites` × `queries` (plus an open-web run of each query, and open-web-only `open_web_queries` for official UKMTO/JMIC/MARAD advisories); official UKMTO incidents straight from its JSON API (`sources.ukmto`, often blocked by Cloudflare on cloud hosts); GDELT batches port names + aliases filtered by GKG `themes`. The dashboard's "Sources searched" panel shows each feed's status. |
 
 ## Scheduling
@@ -84,6 +85,7 @@ port_monitor/
   classify.py          Claude tool-use classifier + heuristic fallback
   store.py             SQLite (+ BigQuery writer)
   impact.py            event × schedule exposure join
+  weather.py           live port weather (Open-Meteo) + tropical cyclones (GDACS)
   report.py            HTML digest, executive summary, Teams card
   pipeline.py          orchestration
 ```

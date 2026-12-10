@@ -156,3 +156,53 @@ def test_ukmto_blocked_is_logged_not_fatal(cfg, monkeypatch):
     log = []
     assert ingest.fetch_ukmto(cfg, datetime.now(timezone.utc), log) == []
     assert log[0]["status"] == "HTTP 403" and log[0]["type"] == "Official"
+
+
+# ---------------------------------------------------------------- weather & cyclones
+class _Resp:
+    def __init__(self, body):
+        self._body = body
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._body
+
+
+def test_port_weather_risk_levels(monkeypatch):
+    from port_monitor import weather
+
+    calm = {"time": "t", "temperature_2m": 24, "weather_code": 0, "wind_speed_10m": 8,
+            "wind_gusts_10m": 12, "wind_direction_10m": 300, "visibility": 20000}
+    gale = {**calm, "wind_speed_10m": 36, "wind_gusts_10m": 45}
+    dust = {**calm, "weather_code": 3, "visibility": 1500}
+
+    def fake_get(url, **kw):
+        if "marine" in url:
+            return _Resp([{"current": {"wave_height": h}} for h in (0.5, 4.0, None)])
+        return _Resp([{"current": c} for c in (calm, gale, dust)])
+
+    monkeypatch.setattr(weather.requests, "get", fake_get)
+    places = [{"name": n, "lat": 25, "lon": 55} for n in ("A", "B", "C")]
+    df = weather.fetch_port_weather(places)
+    assert df["risk"].tolist() == ["ok", "warning", "watch"]
+    assert df.loc[2, "visibility_km"] == 1.5
+
+
+def test_cyclones_keep_current_storms_with_nearest_port(monkeypatch):
+    from port_monitor import weather
+
+    def storm(name, current, lon, lat):
+        return {"geometry": {"type": "Point", "coordinates": [lon, lat]},
+                "properties": {"eventname": name, "eventid": 1, "episodeid": 2, "iscurrent": current,
+                               "alertlevel": "Orange", "severitydata": {"severity": 185.2,
+                                                                         "severitytext": "Category 3"}}}
+
+    monkeypatch.setattr(weather.requests, "get", lambda url, **kw: _Resp({"features": [
+        storm("OLD-26", "false", 60, 15), storm("SHAHEEN-26", "true", 58.5, 20.0)]}))
+    tc = weather.fetch_cyclones([{"name": "Duqm", "lat": 19.667, "lon": 57.7},
+                                 {"name": "Jeddah", "lat": 21.467, "lon": 39.167}])
+    assert tc["name"].tolist() == ["SHAHEEN-26"]
+    assert tc.iloc[0]["nearest"] == "Duqm" and tc.iloc[0]["distance_km"] < 100
+    assert tc.iloc[0]["wind_kn"] == 100

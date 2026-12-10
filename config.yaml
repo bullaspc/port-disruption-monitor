@@ -20,6 +20,17 @@ storage:
     enabled: false
     table: my-project.port_ops.port_disruptions   # project.dataset.table
 
+# Live weather at ports (Open-Meteo) and tropical cyclones (GDACS). Free, no API key.
+weather:
+  enabled: true
+  refresh_minutes: 30               # dashboard cache; both APIs update roughly hourly
+  thresholds:                       # port marker turns amber (watch) / red (warning)
+    watch:   {wind_kn: 22, gust_kn: 30, wave_m: 2.0, visibility_km: 2.0}
+    warning: {wind_kn: 34, gust_kn: 41, wave_m: 3.5, visibility_km: 0.5}
+  cyclones:
+    enabled: true
+    alert_radius_km: 1000           # highlight storms closer than this to a monitored port
+
 alerts:
   severity_threshold: 4             # immediate alert at or above this severity
   teams_webhook_env: TEAMS_WEBHOOK_URL   # env var holding a Teams Workflows webhook URL

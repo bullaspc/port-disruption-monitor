@@ -14,6 +14,7 @@ from port_monitor.ingest import gdelt_requests, rss_feeds
 from port_monitor.pipeline import run
 from port_monitor.report import build_digest, executive_summary, send_email, smtp_configured
 from port_monitor.store import Store
+from port_monitor.weather import fetch_cyclone_geometry, fetch_cyclones, fetch_port_weather
 
 st.set_page_config(page_title="ME Port Disruption Monitor", page_icon="⚓", layout="wide")
 # Streamlit Cloud: expose root-level secrets as env vars (normally automatic; this is a fallback)
@@ -44,6 +45,9 @@ with st.sidebar:
     st.divider()
     days = st.slider("Look back (days)", 1, 30, 7)
     min_sev = st.slider("Minimum severity", 1, 5, 2)
+    wcfg = cfg.get("weather", {})
+    show_wx = st.toggle("Live port weather", value=wcfg.get("enabled", False))
+    show_tc = st.toggle("Live tropical cyclones", value=wcfg.get("cyclones", {}).get("enabled", False))
 
 # ---------------------------------------------------------------- sources
 def show_sources():
@@ -142,21 +146,119 @@ m = m.dropna(subset=["lat"])
 m["color"] = m["severity"].map(SEV_RGB)
 m["radius"] = m["severity"] * 25000
 m["place"] = m["port_name"].fillna(m["chokepoint"])
+m["tip"] = m["place"] + " · S" + m["severity"].astype(str) + "\n" + m["title"]
 view_state = pdk.ViewState(latitude=23, longitude=46, zoom=3.6)
 if len(m) > 1:  # centre and zoom on the events shown
     view_state = pdk.data_utils.compute_view(m[["lon", "lat"]], view_proportion=1)
     view_state.zoom = min(view_state.zoom - 0.4, 6)  # margin so edge markers are not clipped
 elif len(m) == 1:
     view_state = pdk.ViewState(latitude=m["lat"].iloc[0], longitude=m["lon"].iloc[0], zoom=5)
+
+# ---------------------------------------------------------------- live weather + cyclones
+WX_TTL = 60 * wcfg.get("refresh_minutes", 30)
+WX_RGB = {"ok": [22, 163, 74], "watch": [245, 158, 11], "warning": [220, 38, 38]}
+TC_RGB = {"Green": [22, 163, 74], "Orange": [249, 115, 22], "Red": [185, 28, 28]}
+
+
+@st.cache_data(ttl=WX_TTL, show_spinner=False)
+def port_weather():
+    """(DataFrame, error). Failures are cached too, so a dead API does not slow every rerun."""
+    try:
+        return fetch_port_weather(cfg["ports"], wcfg.get("thresholds")), None
+    except Exception as e:  # noqa: BLE001
+        return pd.DataFrame(), str(e)
+
+
+@st.cache_data(ttl=WX_TTL, show_spinner=False)
+def cyclones():
+    try:
+        tc = fetch_cyclones(cfg["ports"])
+    except Exception as e:  # noqa: BLE001
+        return pd.DataFrame(), [], str(e)
+    shapes = []
+    for _, r in tc.iterrows():
+        try:
+            shapes.append({"name": r["name"], **fetch_cyclone_geometry(r["eventid"], r["episodeid"])})
+        except Exception:  # noqa: BLE001  (track is a nice-to-have; the storm centre is still shown)
+            pass
+    return tc, shapes, None
+
+
+layers = []
+wx, wx_err = port_weather() if show_wx else (pd.DataFrame(), None)
+tc, tc_shapes, tc_err = cyclones() if show_tc else (pd.DataFrame(), [], None)
+
+for shape in tc_shapes:  # cone / wind field / track below the markers
+    polys = pd.DataFrame([{"ring": p["ring"], "tip": f"{shape['name']} · {p['kind']}"} for p in shape["polygons"]])
+    paths = pd.DataFrame([{"path": p, "tip": f"{shape['name']} track"} for p in shape["paths"]])
+    if not polys.empty:
+        layers.append(pdk.Layer("PolygonLayer", polys, get_polygon="ring", get_fill_color=[239, 68, 68, 25],
+                                get_line_color=[239, 68, 68, 120], line_width_min_pixels=1, pickable=True))
+    if not paths.empty:
+        layers.append(pdk.Layer("PathLayer", paths, get_path="path", get_color=[127, 29, 29],
+                                width_min_pixels=2, pickable=True))
+
+layers.append(pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "radius", "tip"]],
+                        get_position="[lon, lat]", get_fill_color="color", get_radius="radius",
+                        opacity=0.6, pickable=True))
+
+if not wx.empty:
+    w = wx.copy()
+    w["color"] = w["risk"].map(WX_RGB)
+    w["label"] = w["wind_kn"].round().astype("Int64").astype(str) + " kn"
+    w["tip"] = (w["name"] + " · " + w["conditions"] + "\nWind " + w["wind_kn"].astype(str) + " kn, gusts "
+                + w["gust_kn"].astype(str) + " kn · waves " + w["wave_m"].astype(str) + " m · vis "
+                + w["visibility_km"].astype(str) + " km · " + w["temp_c"].astype(str) + "°C")
+    layers.append(pdk.Layer("ScatterplotLayer", w, get_position="[lon, lat]", get_fill_color="color",
+                            get_radius=1, radius_min_pixels=6, radius_max_pixels=6, stroked=True, get_line_color=[255, 255, 255],
+                            line_width_min_pixels=1, pickable=True))
+    layers.append(pdk.Layer("TextLayer", w, get_position="[lon, lat]", get_text="label", get_size=11,
+                            get_color=[30, 41, 59], get_pixel_offset=[0, -14]))
+
+if not tc.empty:
+    t = tc.copy()
+    t["color"] = t["alert"].map(TC_RGB).apply(lambda c: c if isinstance(c, list) else [107, 114, 128])
+    t["tip"] = (t["name"] + " · GDACS " + t["alert"].fillna("") + "\n" + t["category"].fillna("")
+                + "\n" + t["distance_km"].astype(str) + " km from " + t["nearest"])
+    layers.append(pdk.Layer("ScatterplotLayer", t, get_position="[lon, lat]", get_fill_color="color",
+                            get_radius=1, radius_min_pixels=10, radius_max_pixels=10, stroked=True, get_line_color=[0, 0, 0],
+                            line_width_min_pixels=2, pickable=True))
+    layers.append(pdk.Layer("TextLayer", t, get_position="[lon, lat]", get_text="name", get_size=13,
+                            get_color=[127, 29, 29], get_pixel_offset=[0, 20]))
+
 _, map_col, _ = st.columns([1, 3, 1])
 with map_col:
-    st.pydeck_chart(pdk.Deck(
-        map_style=None,
-        initial_view_state=view_state,
-        layers=[pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "radius", "place", "title", "severity"]],
-                          get_position="[lon, lat]", get_fill_color="color", get_radius="radius",
-                          opacity=0.6, pickable=True)],
-        tooltip={"text": "{place} · S{severity}\n{title}"}), height=300)
+    st.pydeck_chart(pdk.Deck(map_style=None, initial_view_state=view_state, layers=layers,
+                             tooltip={"text": "{tip}"}), height=300)
+    if show_wx:
+        st.caption("Port dots: live weather (green ok · amber watch · red warning), label = wind in knots. "
+                   "Source: Open-Meteo." + (f" ⚠️ Weather unavailable: {wx_err}" if wx_err else ""))
+
+if show_tc:
+    radius = wcfg.get("cyclones", {}).get("alert_radius_km", 1000)
+    st.subheader("Active tropical cyclones")
+    if tc_err:
+        st.warning(f"GDACS cyclone feed unavailable ({tc_err}). Retrying in {WX_TTL // 60} min.")
+    elif tc.empty:
+        st.write("No active tropical cyclones worldwide (GDACS).")
+    else:
+        close = tc[tc["distance_km"] <= radius]
+        for _, r in close.iterrows():
+            st.error(f"🌀 **{r['name']}** is {r['distance_km']:,} km from **{r['nearest']}** "
+                     f"— {r['category']} (GDACS {r['alert']})")
+        st.dataframe(tc[["name", "alert", "wind_kn", "category", "nearest", "distance_km", "updated", "report"]],
+                     column_config={"report": st.column_config.LinkColumn("GDACS", display_text="open"),
+                                    "distance_km": st.column_config.NumberColumn("km to nearest port"),
+                                    "wind_kn": st.column_config.NumberColumn("max wind (kn)")},
+                     hide_index=True, width="stretch")
+
+if show_wx and not wx.empty:
+    with st.expander(f"🌤️ Port weather now — {int((wx['risk'] != 'ok').sum())} port(s) on watch/warning"):
+        order = {"warning": 0, "watch": 1, "ok": 2}
+        st.dataframe(wx.sort_values("risk", key=lambda s: s.map(order))[
+                         ["risk", "name", "conditions", "wind_kn", "gust_kn", "wind_dir", "wave_m",
+                          "visibility_km", "temp_c", "observed"]],
+                     hide_index=True, width="stretch")
 
 # ---------------------------------------------------------------- tables
 def full_height(n_rows: int) -> int:
