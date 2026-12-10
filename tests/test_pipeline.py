@@ -83,3 +83,30 @@ def test_send_email_builds_html_message(monkeypatch):
     server.starttls.assert_called_once()
     sent = server.send_message.call_args[0][0]
     assert sent["To"] == "a@test, b@test" and "<h1>hi</h1>" in sent.as_string()
+
+
+def test_gdelt_title_only_needs_just_a_place(cfg):
+    gz = Gazetteer(cfg)
+    a = art("Houthi claim on vessel off Hodeidah")             # no disruption word in title
+    assert not gz.is_candidate(a)
+    a.query_qualified = True
+    assert gz.is_candidate(a)
+    b = art("Shipping rates climb")                            # still needs a place
+    b.query_qualified = True
+    assert not gz.is_candidate(b)
+
+
+def test_gdelt_queries_include_aliases_and_themes(cfg):
+    from urllib.parse import unquote_plus
+    from port_monitor.ingest import gdelt_requests
+    urls = " ".join(unquote_plus(u) for _, u in gdelt_requests(cfg))
+    assert '"Shahid Rajaee"' in urls and '"Hudaydah"' in urls and '"Hormuz"' in urls
+    assert "theme:MARITIME_INCIDENT" in urls and "maxrecords=250" in urls
+
+
+def test_google_news_feeds_per_site_and_query(cfg):
+    from port_monitor.ingest import rss_feeds
+    gn = cfg["sources"]["google_news"]
+    feeds = [f for f in rss_feeds(cfg) if f.get("google_news")]
+    assert len(feeds) == (len(gn["sites"]) + 1) * len(gn["queries"])   # +1 = open web
+    assert any(f["name"].startswith("Open web") and "site%3A" not in f["url"] for f in feeds)

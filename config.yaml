@@ -27,7 +27,14 @@ alerts:
 sources:
   gdelt:
     enabled: true
-    ports_per_query: 6              # GDELT limits query length; ports are batched
+    terms_per_query: 8              # GDELT limits query length; place names + aliases are batched
+    maxrecords: 250                 # API maximum per query
+    context_terms: [port, shipping, vessel, tanker, cargo, terminal]
+    # GKG themes (matched on full text). At least one must apply. Empty list = no theme filter.
+    themes: [MARITIME_INCIDENT, BLOCKADE, STRIKE, TERROR, NATURAL_DISASTER, CYBER_ATTACK]
+    # Non-English titles come back untranslated, so the place-name filter only works for
+    # languages your gazetteer aliases cover. Empty list = all languages.
+    languages: [english]
   rss:
     - name: gCaptain
       url: https://gcaptain.com/feed/
@@ -46,12 +53,23 @@ sources:
   # Reuters content, a Reuters Connect licence is the proper route.
   google_news:
     enabled: true
-    query: '(port OR shipping OR vessel OR tanker) ("Red Sea" OR Hormuz OR Suez OR "Gulf of Aden" OR "Persian Gulf" OR "Middle East" OR Dubai OR Jeddah OR Oman)'
+    open_web: true                  # also run each query without a site: restriction
+    # Narrow queries: each Google News feed returns at most ~100 items.
+    queries:
+      Gulf: '(port OR shipping OR vessel OR tanker OR terminal) (Hormuz OR "Persian Gulf" OR "Arabian Gulf" OR "Jebel Ali" OR Fujairah OR "Khor Fakkan" OR "Khalifa Port" OR Dammam OR "Hamad Port" OR Salalah OR Sohar OR Duqm OR "Umm Qasr" OR "Bandar Abbas" OR Shuwaikh) (attack OR seized OR closure OR closed OR suspended OR strike OR congestion OR delays OR drone OR missile OR storm OR fire OR disruption OR halted)'
+      Red Sea & Suez: '(port OR shipping OR vessel OR tanker OR terminal) ("Red Sea" OR "Bab el-Mandeb" OR "Gulf of Aden" OR Suez OR Houthi OR Jeddah OR Aqaba OR Hodeidah OR Aden OR Haifa OR Ashdod OR "Port Said") (attack OR seized OR closure OR closed OR suspended OR strike OR congestion OR delays OR drone OR missile OR storm OR fire OR disruption OR diverted OR halted)'
     sites:
       - {name: Reuters, domain: reuters.com}
       - {name: Lloyd's List, domain: lloydslist.com}
       - {name: TradeWinds, domain: tradewindsnews.com}
       - {name: JOC, domain: joc.com}
+      # Regional outlets - often first on local port news
+      - {name: The National, domain: thenationalnews.com}
+      - {name: Arab News, domain: arabnews.com}
+      - {name: Gulf News, domain: gulfnews.com}
+      - {name: Khaleej Times, domain: khaleejtimes.com}
+      - {name: Zawya, domain: zawya.com}
+      - {name: Times of Oman, domain: timesofoman.com}
 
 # Words that indicate a shipping context (at least one required)
 context_keywords: [port, ports, shipping, vessel, vessels, ship, ships, container, containers,

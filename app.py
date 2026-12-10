@@ -60,8 +60,7 @@ def show_sources():
                       for f in rss_feeds(cfg)]
         if cfg["sources"]["gdelt"]["enabled"]:
             configured += [{"type": "GDELT", "name": label, "url": url} for label, url in
-                           gdelt_requests(cfg["ports"], cfg["chokepoints"], cfg["pipeline"]["lookback_hours"],
-                                          cfg["sources"]["gdelt"]["ports_per_query"])]
+                           gdelt_requests(cfg)]
         st.dataframe(pd.DataFrame(configured), column_config={"url": st.column_config.LinkColumn("url")},
                      hide_index=True, width="stretch")
         st.caption("Feeds and ports are edited in config.yaml. Article links are in the Events table.")

@@ -15,6 +15,7 @@ class Article:
     matched_ports: list[str] = field(default_factory=list)        # UN/LOCODEs
     matched_chokepoints: list[str] = field(default_factory=list)
     matched_keywords: list[str] = field(default_factory=list)
+    query_qualified: bool = False  # source query already required shipping context + disruption
 
     @property
     def uid(self) -> str:

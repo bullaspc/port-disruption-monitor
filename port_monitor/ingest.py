@@ -21,13 +21,18 @@ def rss_feeds(cfg: dict) -> list[dict]:
     """Direct RSS feeds plus generated Google News site-search feeds."""
     feeds = list(cfg["sources"].get("rss", []))
     gn = cfg["sources"].get("google_news", {})
-    if gn.get("enabled"):
-        days = max(1, round(cfg["pipeline"]["lookback_hours"] / 24))
-        for site in gn["sites"]:
-            params = {"q": f"site:{site['domain']} {gn['query']} when:{days}d",
-                      "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    if not gn.get("enabled"):
+        return feeds
+    days = max(1, round(cfg["pipeline"]["lookback_hours"] / 24))
+    # Separate narrow queries instead of one big OR: each feed is capped at ~100 items.
+    targets = [(s["name"], f"site:{s['domain']} ") for s in gn.get("sites", [])]
+    if gn.get("open_web", True):          # no site restriction: catches outlets not listed
+        targets.append(("Open web", ""))
+    for label, prefix in targets:
+        for qname, q in gn["queries"].items():
+            params = {"q": f"{prefix}{q} when:{days}d", "hl": "en-US", "gl": "US", "ceid": "US:en"}
             url = requests.Request("GET", GNEWS_URL, params=params).prepare().url
-            feeds.append({"name": f"{site['name']} (Google News)", "url": url, "google_news": True})
+            feeds.append({"name": f"{label} - {qname} (Google News)", "url": url, "google_news": True})
     return feeds
 
 
@@ -82,27 +87,47 @@ def _strip_html(s: str) -> str:
 
 
 # ---------------------------------------------------------------- GDELT
-def gdelt_requests(ports: list[dict], chokepoints: list[dict], lookback_hours: int,
-                   ports_per_query: int = 6) -> list[tuple[str, str]]:
+def _gdelt_terms(ports: list[dict], chokepoints: list[dict]) -> list[str]:
+    """Names plus aliases, deduplicated; GDELT rejects very short keywords."""
+    seen, terms = set(), []
+    for item in [*ports, *chokepoints]:
+        for t in [item["name"], *item.get("aliases", [])]:
+            if len(t) >= 4 and t.lower() not in seen:
+                seen.add(t.lower())
+                terms.append(t)
+    return terms
+
+
+def gdelt_requests(cfg: dict) -> list[tuple[str, str]]:
     """(label, full request URL) for each GDELT batch query - GDELT caps query length."""
-    names = [p["name"] for p in ports] + [c["name"] for c in chokepoints]
+    g = cfg["sources"]["gdelt"]
+    terms = _gdelt_terms(cfg["ports"], cfg["chokepoints"])
+    size = g.get("terms_per_query", 8)
+    context = " OR ".join(g.get("context_terms", ["port", "shipping", "vessel"]))
+    themes = " OR ".join(f"theme:{t}" for t in g.get("themes", []))
+    langs = g.get("languages", ["english"])
+    lang = " OR ".join(f"sourcelang:{l}" for l in langs) if langs else ""
     reqs = []
-    for i in range(0, len(names), ports_per_query):
-        batch = names[i:i + ports_per_query]
+    for i in range(0, len(terms), size):
+        batch = terms[i:i + size]
         places = " OR ".join(f'"{n}"' for n in batch)
-        params = {"query": f"({places}) (port OR shipping OR vessel) sourcelang:english",
-                  "mode": "artlist", "format": "json", "maxrecords": 75,
-                  "timespan": f"{lookback_hours}h", "sort": "datedesc"}
+        q = f"({places}) ({context})"
+        if themes:
+            q += f" ({themes})"
+        if lang:
+            q += f" ({lang})" if len(langs) > 1 else f" {lang}"
+        params = {"query": q, "mode": "artlist", "format": "json",
+                  "maxrecords": g.get("maxrecords", 250),
+                  "timespan": f"{cfg['pipeline']['lookback_hours']}h", "sort": "datedesc"}
         url = requests.Request("GET", GDELT_URL, params=params).prepare().url
         reqs.append((f"GDELT: {', '.join(batch)}", url))
     return reqs
 
 
-def fetch_gdelt(ports: list[dict], chokepoints: list[dict], lookback_hours: int,
-                ports_per_query: int = 6, fetch_log: list | None = None) -> list[Article]:
+def fetch_gdelt(cfg: dict, fetch_log: list | None = None) -> list[Article]:
     """Query GDELT DOC 2.0 in batches of place names."""
     out: list[Article] = []
-    for i, (label, url) in enumerate(gdelt_requests(ports, chokepoints, lookback_hours, ports_per_query)):
+    for i, (label, url) in enumerate(gdelt_requests(cfg)):
         entry = {"type": "GDELT", "name": label, "url": url}
         try:
             r = requests.get(url, headers=UA, timeout=30)
@@ -115,8 +140,10 @@ def fetch_gdelt(ports: list[dict], chokepoints: list[dict], lookback_hours: int,
             arts = []
         for a in arts:
             published = datetime.strptime(a["seendate"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            # The query already required place + shipping context (+ disruption themes), but GDELT
+            # gives only a title, so the keyword pre-filter would wrongly drop most of these.
             out.append(Article(title=a.get("title", ""), url=a["url"], published=published,
-                               source=f"GDELT/{a.get('domain', '')}"))
+                               source=f"GDELT/{a.get('domain', '')}", query_qualified=True))
         log.info("GDELT batch %d -> %d items", i + 1, len(arts))
         time.sleep(5)  # GDELT asks for max 1 request / 5 s
     return out
@@ -159,7 +186,5 @@ def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None) -> lis
     since = datetime.now(timezone.utc) - timedelta(hours=cfg["pipeline"]["lookback_hours"])
     articles = fetch_rss(rss_feeds(cfg), since, fetch_log)
     if cfg["sources"]["gdelt"]["enabled"]:
-        articles += fetch_gdelt(cfg["ports"], cfg["chokepoints"],
-                                cfg["pipeline"]["lookback_hours"],
-                                cfg["sources"]["gdelt"]["ports_per_query"], fetch_log)
+        articles += fetch_gdelt(cfg, fetch_log)
     return articles
