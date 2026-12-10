@@ -30,10 +30,17 @@ def rss_feeds(cfg: dict) -> list[dict]:
         targets.append(("Open web", ""))
     for label, prefix in targets:
         for qname, q in gn["queries"].items():
-            params = {"q": f"{prefix}{q} when:{days}d", "hl": "en-US", "gl": "US", "ceid": "US:en"}
-            url = requests.Request("GET", GNEWS_URL, params=params).prepare().url
-            feeds.append({"name": f"{label} - {qname} (Google News)", "url": url, "google_news": True})
+            feeds.append(_gnews_feed(f"{label} - {qname}", f"{prefix}{q}", days))
+    # Open-web only (not repeated per site): e.g. official advisories as reported by the press
+    for qname, q in gn.get("open_web_queries", {}).items():
+        feeds.append(_gnews_feed(qname, q, days))
     return feeds
+
+
+def _gnews_feed(name: str, q: str, days: int) -> dict:
+    params = {"q": f"{q} when:{days}d", "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    url = requests.Request("GET", GNEWS_URL, params=params).prepare().url
+    return {"name": f"{name} (Google News)", "url": url, "google_news": True}
 
 
 def _utc(dt: datetime) -> datetime:

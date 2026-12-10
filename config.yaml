@@ -58,6 +58,10 @@ sources:
     queries:
       Gulf: '(port OR shipping OR vessel OR tanker OR terminal) (Hormuz OR "Persian Gulf" OR "Arabian Gulf" OR "Jebel Ali" OR Fujairah OR "Khor Fakkan" OR "Khalifa Port" OR Dammam OR "Hamad Port" OR Salalah OR Sohar OR Duqm OR "Umm Qasr" OR "Bandar Abbas" OR Shuwaikh) (attack OR seized OR closure OR closed OR suspended OR strike OR congestion OR delays OR drone OR missile OR storm OR fire OR disruption OR halted)'
       Red Sea & Suez: '(port OR shipping OR vessel OR tanker OR terminal) ("Red Sea" OR "Bab el-Mandeb" OR "Gulf of Aden" OR Suez OR Houthi OR Jeddah OR Aqaba OR Hodeidah OR Aden OR Haifa OR Ashdod OR "Port Said") (attack OR seized OR closure OR closed OR suspended OR strike OR congestion OR delays OR drone OR missile OR storm OR fire OR disruption OR diverted OR halted)'
+    # Official security advisories (UKMTO, JMIC, MARAD MSCI). Their websites have no RSS feed
+    # and block automated requests, so these are picked up via press coverage of each notice.
+    open_web_queries:
+      Official advisories: '(UKMTO OR "UK Maritime Trade Operations" OR JMIC OR "Joint Maritime Information Center" OR MARAD OR "MSCI advisory" OR "maritime security advisory" OR "Combined Maritime Forces")'
     sites:
       - {name: Reuters, domain: reuters.com}
       - {name: Lloyd's List, domain: lloydslist.com}
@@ -74,7 +78,8 @@ sources:
 # Words that indicate a shipping context (at least one required)
 context_keywords: [port, ports, shipping, vessel, vessels, ship, ships, container, containers,
   terminal, cargo, berth, berthing, tanker, maritime, strait, canal, harbour, harbor,
-  carrier, carriers, freight, dockworkers, mariners, seafarers, transit, transits]
+  carrier, carriers, freight, dockworkers, mariners, seafarers, transit, transits,
+  UKMTO, JMIC, MARAD, mariner, crew]
 
 # Words that indicate a disruption (at least one required)
 disruption_keywords: [strike, strikes, closure, closed, closes, suspend, suspended, suspension,

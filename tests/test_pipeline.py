@@ -108,5 +108,13 @@ def test_google_news_feeds_per_site_and_query(cfg):
     from port_monitor.ingest import rss_feeds
     gn = cfg["sources"]["google_news"]
     feeds = [f for f in rss_feeds(cfg) if f.get("google_news")]
-    assert len(feeds) == (len(gn["sites"]) + 1) * len(gn["queries"])   # +1 = open web
+    assert len(feeds) == (len(gn["sites"]) + 1) * len(gn["queries"]) + len(gn.get("open_web_queries", {}))
     assert any(f["name"].startswith("Open web") and "site%3A" not in f["url"] for f in feeds)
+
+
+def test_official_advisories_feed_and_filter(cfg):
+    from port_monitor.ingest import rss_feeds
+    adv = [f for f in rss_feeds(cfg) if f["name"].startswith("Official advisories")]
+    assert len(adv) == 1 and "UKMTO" in adv[0]["url"] and "site%3A" not in adv[0]["url"]
+    # UKMTO itself counts as shipping context
+    assert Gazetteer(cfg).is_candidate(art("UKMTO reports explosion near Hodeidah"))
