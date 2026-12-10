@@ -155,3 +155,41 @@ def fetch_cyclone_geometry(eventid, episodeid, timeout: int = 25) -> dict:
     if not paths and len(points) > 1:  # some episodes only carry track points: join them
         paths.append(points)
     return {"paths": paths, "polygons": polygons}
+
+
+def cyclones_near_ports(places: list[dict], radius_km: float, close_km: float = 300) -> pd.DataFrame:
+    """Active storms within radius_km of at least one place, with every place in range listed."""
+    tc = fetch_cyclones(places)
+    if tc.empty:
+        return tc
+    tc = tc[tc["distance_km"] <= radius_km].copy()
+
+    def in_range(r):
+        hits = sorted(((round(haversine_km(r["lat"], r["lon"], q["lat"], q["lon"])), q) for q in places),
+                      key=lambda x: x[0])
+        return [{"name": q["name"], "unlocode": q.get("unlocode"), "km": km} for km, q in hits if km <= radius_km]
+
+    tc["ports_in_range"] = tc.apply(in_range, axis=1) if not tc.empty else []
+    tc["proximity"] = tc["distance_km"].apply(lambda d: "close" if d <= close_km else "in range")
+    return tc
+
+
+def cyclone_exposure(tc: pd.DataFrame, schedule: pd.DataFrame, horizon_days: int) -> pd.DataFrame:
+    """Scheduled calls in the next horizon_days at ports within range of each storm."""
+    if tc.empty or schedule.empty:
+        return pd.DataFrame()
+    now = pd.Timestamp.now(tz="UTC")
+    window = schedule[(schedule["eta"] >= now - pd.Timedelta(days=1)) &
+                      (schedule["eta"] <= now + pd.Timedelta(days=horizon_days))]
+    hits = []
+    for _, r in tc.iterrows():
+        km = {p["unlocode"]: p["km"] for p in r["ports_in_range"]}
+        m = window[window["port_unlocode"].isin(km)]
+        hits.append(m.assign(storm=r["name"], eventid=r["eventid"], km_from_storm=m["port_unlocode"].map(km)))
+    out = pd.concat(hits, ignore_index=True) if hits else pd.DataFrame()
+    return out[["storm", "eventid", "vessel", "voyage", "port_name", "eta", "km_from_storm"]] if not out.empty else out
+
+
+def ports_in_range_text(ports: list[dict], limit: int = 4) -> str:
+    txt = ", ".join(f"{p['name']} ({p['km']:,} km)" for p in ports[:limit])
+    return txt + (f" +{len(ports) - limit} more" if len(ports) > limit else "")

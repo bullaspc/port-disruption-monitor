@@ -29,6 +29,7 @@ class Store:
         self.con = sqlite3.connect(path)
         self.con.row_factory = sqlite3.Row
         self.con.execute(DDL)
+        self.con.execute("CREATE TABLE IF NOT EXISTS cyclone_alerts (key TEXT PRIMARY KEY, sent_at TEXT)")
 
     def seen_uids(self) -> set[str]:
         return {r[0] for r in self.con.execute("SELECT uid FROM events")}
@@ -47,6 +48,14 @@ class Store:
 
     def mark_alerted(self, uids: list[str]) -> None:
         self.con.executemany("UPDATE events SET alerted=1 WHERE uid=?", [(u,) for u in uids])
+        self.con.commit()
+
+    def cyclone_alerted(self, key: str) -> bool:
+        return self.con.execute("SELECT 1 FROM cyclone_alerts WHERE key=?", (key,)).fetchone() is not None
+
+    def mark_cyclone_alerted(self, key: str) -> None:
+        self.con.execute("INSERT OR IGNORE INTO cyclone_alerts VALUES (?, ?)",
+                         (key, datetime.now(timezone.utc).isoformat()))
         self.con.commit()
 
     def events_df(self, days: int = 7, relevant_only: bool = True) -> pd.DataFrame:

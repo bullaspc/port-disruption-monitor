@@ -11,7 +11,7 @@ from port_monitor.impact import exposed_vessels, find_impacted, load_schedule
 import json
 
 from port_monitor.ingest import gdelt_requests, rss_feeds
-from port_monitor.pipeline import run
+from port_monitor.pipeline import _cyclones, run
 from port_monitor.report import build_digest, executive_summary, send_email, smtp_configured
 from port_monitor.store import Store
 from port_monitor.weather import fetch_cyclone_geometry, fetch_cyclones, fetch_port_weather
@@ -122,9 +122,12 @@ with st.expander("📧 Email this digest"):
         else:
             try:
                 with st.spinner("Building and sending digest..."):
-                    summary = executive_summary(view, impacted, cfg["llm"]["model"])
+                    storms, storm_calls, storm_note = _cyclones(  # live storms even in demo mode
+                        cfg, schedule, cfg["pipeline"]["impact_horizon_days"], demo=False)
+                    summary = executive_summary(view, impacted, cfg["llm"]["model"], storms)
                     path = build_digest(view, impacted, summary,
-                                        str(Path(cfg["storage"]["sqlite_path"]).parent))
+                                        str(Path(cfg["storage"]["sqlite_path"]).parent),
+                                        storms, storm_calls, storm_note)
                     send_email(path.read_text(encoding="utf-8"),
                                f"Port disruption digest - {pd.Timestamp.now():%d %b %Y}", recipients)
                 st.success(f"Sent to {', '.join(recipients)}")

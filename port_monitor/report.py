@@ -14,9 +14,20 @@ log = logging.getLogger(__name__)
 SEV_COLOR = {1: "#6b7280", 2: "#2563eb", 3: "#d97706", 4: "#dc2626", 5: "#7f1d1d"}
 
 
-def executive_summary(events: pd.DataFrame, impacted: pd.DataFrame, model: str) -> str:
+def cyclone_lines(cyclones: pd.DataFrame | None) -> list[str]:
+    from .weather import ports_in_range_text
+    if cyclones is None or cyclones.empty:
+        return []
+    return [f"Tropical cyclone {r['name']} (GDACS {r['alert']}, {r['category']}) is {r['distance_km']:,} km "
+            f"from {r['nearest']}; ports in range: {ports_in_range_text(r['ports_in_range'])}."
+            for _, r in cyclones.iterrows()]
+
+
+def executive_summary(events: pd.DataFrame, impacted: pd.DataFrame, model: str,
+                      cyclones: pd.DataFrame | None = None) -> str:
     leaders = events.drop_duplicates("cluster_id")
-    if leaders.empty:
+    storms = cyclone_lines(cyclones)
+    if leaders.empty and not storms:
         return "No relevant disruptions detected in the period."
     lines = [f"- [S{r.severity}] {r.port_name or r.chokepoint}: {r.summary} Impact: {r.operational_impact}"
              for r in leaders.itertuples()]
@@ -24,20 +35,25 @@ def executive_summary(events: pd.DataFrame, impacted: pd.DataFrame, model: str) 
     v = exposed_vessels(impacted)
     exposure = f"{v} vessels exposed in the planning horizon." if v else "No scheduled calls exposed."
     if not os.getenv("ANTHROPIC_API_KEY"):
+        if leaders.empty:
+            return " ".join(storms)
         top = leaders.iloc[0]
-        return (f"{len(leaders)} distinct disruptions detected; most severe: {top['title']} "
-                f"(severity {top['severity']}). {exposure}")
+        return " ".join([f"{len(leaders)} distinct disruptions detected; most severe: {top['title']} "
+                         f"(severity {top['severity']}). {exposure}", *storms])
     import anthropic
     msg = anthropic.Anthropic().messages.create(
         model=model, max_tokens=400,
         messages=[{"role": "user", "content":
                    "Write a 3-4 sentence executive summary for a shipping operations manager. "
                    "Lead with the most operationally significant item, mention exposure, no fluff.\n\n"
-                   + "\n".join(lines) + "\n\nExposure: " + exposure}])
+                   + "\n".join(lines + storms) + "\n\nExposure: " + exposure}])
     return msg.content[0].text.strip()
 
 
-def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out_dir: str) -> Path:
+def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out_dir: str,
+                 cyclones: pd.DataFrame | None = None, cyclone_calls: pd.DataFrame | None = None,
+                 cyclone_note: str = "") -> Path:
+    """cyclones=None leaves the cyclone section out (e.g. offline demo); cyclone_note explains a gap."""
     leaders = events.drop_duplicates("cluster_id")
     now = datetime.now(timezone.utc)
 
@@ -45,7 +61,8 @@ def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out
         return f'<span class="sev" style="background:{SEV_COLOR.get(int(s), "#999")}">S{int(s)}</span>'
 
     ev_rows = "".join(
-        f"<tr><td>{badge(r.severity)}</td><td>{html.escape(str(r.port_name or r.chokepoint))}</td>"
+        f"<tr><td>{badge(r.severity)}</td>"
+        f"<td>{html.escape(str(r.port_name if pd.notna(r.port_name) else r.chokepoint))}</td>"
         f"<td>{r.event_type.replace('_', ' ')}</td><td>{r.status}</td>"
         f"<td><a href='{html.escape(r.url)}'>{html.escape(r.title)}</a><br>"
         f"<small>{html.escape(r.operational_impact)}</small></td>"
@@ -54,6 +71,8 @@ def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out
         f"<tr><td>{badge(r.severity)}</td><td>{html.escape(r.vessel)}</td><td>{r.voyage}</td>"
         f"<td>{r.port_name}</td><td>{r.eta:%d %b}</td><td>{r.exposure}</td></tr>"
         for r in impacted.itertuples()) if not impacted.empty else "<tr><td colspan=6>None</td></tr>"
+
+    tc_html = _cyclone_section(cyclones, cyclone_calls, cyclone_note)
 
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>Port disruption digest {now:%Y-%m-%d}</title><style>
@@ -65,6 +84,7 @@ th{{background:#f3f4f6}} .sev{{color:#fff;border-radius:4px;padding:2px 6px;font
 small{{color:#4b5563}}</style></head><body>
 <h1>Middle East port disruption digest &middot; {now:%d %b %Y}</h1>
 <div class="summary">{html.escape(summary)}</div>
+{tc_html}
 <h2>Disruptions ({len(leaders)})</h2>
 <table><tr><th>Sev</th><th>Location</th><th>Type</th><th>Status</th><th>Event</th><th>Published (UTC)</th></tr>{ev_rows}</table>
 <h2>Exposed vessel calls</h2>
@@ -73,6 +93,51 @@ small{{color:#4b5563}}</style></head><body>
     path = Path(out_dir) / f"digest_{now:%Y%m%d}.html"
     path.write_text(doc, encoding="utf-8")
     return path
+
+
+def _cyclone_section(cyclones, calls, note: str) -> str:
+    from .weather import ports_in_range_text
+    if cyclones is None and not note:
+        return ""
+    head = "<h2>&#127744; Tropical cyclones near monitored ports</h2>"
+    if note:
+        return head + f"<p><small>{html.escape(note)}</small></p>"
+    if cyclones.empty:
+        return head + "<p>None.</p>"
+    calls = calls if calls is not None else pd.DataFrame()
+    rows = ""
+    for _, r in cyclones.iterrows():
+        mine = calls[calls["eventid"] == r["eventid"]] if not calls.empty else calls
+        vessels = (f"{mine['vessel'].nunique()} vessel(s): "
+                   + html.escape(", ".join(f"{c.vessel} @ {c.port_name} {c.eta:%d %b}"
+                                           for c in mine.sort_values("eta").head(8).itertuples()))
+                   + (f" +{len(mine) - 8} more" if len(mine) > 8 else "")
+                   if not mine.empty else "none scheduled")
+        color = {"Red": "#7f1d1d", "Orange": "#ea580c"}.get(r["alert"], "#16a34a")
+        rows += (f"<tr><td><b>{html.escape(str(r['name']))}</b></td>"
+                 f"<td><span class='sev' style='background:{color}'>{html.escape(str(r['alert']))}</span></td>"
+                 f"<td>{html.escape(str(r['category']))}</td>"
+                 f"<td>{html.escape(ports_in_range_text(r['ports_in_range']))}</td><td>{vessels}</td>"
+                 f"<td><a href='{html.escape(str(r['report']))}'>GDACS</a></td></tr>")
+    return head + ("<table><tr><th>Storm</th><th>GDACS</th><th>Intensity</th><th>Ports in range</th>"
+                   f"<th>Calls exposed</th><th></th></tr>{rows}</table>")
+
+
+def send_cyclone_alert(storm: dict, webhook_url: str, exposure: str = "") -> bool:
+    """Teams Adaptive Card for a tropical cyclone within range of monitored ports."""
+    from .weather import ports_in_range_text
+    card = {"type": "AdaptiveCard", "version": "1.4", "body": [
+        {"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": True,
+         "text": f"🌀 Tropical cyclone {storm['name']} – {storm['distance_km']:,} km from {storm['nearest']}"},
+        {"type": "FactSet", "facts": [
+            {"title": "GDACS alert", "value": str(storm["alert"])},
+            {"title": "Intensity", "value": str(storm["category"])},
+            {"title": "Ports in range", "value": ports_in_range_text(storm["ports_in_range"])},
+            *([{"title": "Exposure", "value": exposure}] if exposure else []),
+        ]},
+    ], "actions": [{"type": "Action.OpenUrl", "title": "GDACS report", "url": storm["report"]}]
+        if storm.get("report") else []}
+    return _post_card(card, webhook_url)
 
 
 def send_teams_alert(event: dict, webhook_url: str, exposure: str = "") -> bool:
@@ -85,6 +150,10 @@ def send_teams_alert(event: dict, webhook_url: str, exposure: str = "") -> bool:
         {"type": "TextBlock", "wrap": True, "text": f"**Impact:** {event['operational_impact']}"},
         *([{"type": "TextBlock", "wrap": True, "text": f"**Exposure:** {exposure}"}] if exposure else []),
     ], "actions": [{"type": "Action.OpenUrl", "title": "Source", "url": event["url"]}]}
+    return _post_card(card, webhook_url)
+
+
+def _post_card(card: dict, webhook_url: str) -> bool:
     payload = {"type": "message", "attachments": [
         {"contentType": "application/vnd.microsoft.card.adaptive", "content": card}]}
     try:

@@ -13,7 +13,7 @@ from .config import port_lookup
 from .dedupe import assign_cluster, drop_seen
 from .filters import prefilter
 from .impact import exposed_vessels, find_impacted, load_schedule
-from .report import build_digest, executive_summary, send_teams_alert
+from .report import build_digest, executive_summary, send_cyclone_alert, send_teams_alert
 from .store import Store, write_bigquery
 
 log = logging.getLogger(__name__)
@@ -69,8 +69,10 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     schedule = load_schedule(schedule_path)
     impacted = find_impacted(events_df, schedule, cfg["pipeline"]["impact_horizon_days"])
     out_dir = str(out_dir)
-    summary = executive_summary(events_df, impacted, cfg["llm"]["model"])
-    digest = build_digest(events_df, impacted, summary, out_dir)
+    horizon = cfg["pipeline"]["impact_horizon_days"]
+    cyclones, cyclone_calls, cyclone_note = _cyclones(cfg, schedule, horizon, demo)
+    summary = executive_summary(events_df, impacted, cfg["llm"]["model"], cyclones)
+    digest = build_digest(events_df, impacted, summary, out_dir, cyclones, cyclone_calls, cyclone_note)
     if not impacted.empty:
         impacted.to_csv(Path(out_dir) / "impacted_calls.csv", index=False)
 
@@ -90,10 +92,46 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
             if send_teams_alert(e, webhook, txt):
                 sent.append(e["uid"])
         store.mark_alerted(sent)
+        cyclone_alerts = _alert_cyclones(cyclones, cyclone_calls, store, webhook, horizon)
+    else:
+        cyclone_alerts = 0
 
     stats = {"collected": len(raw), "candidates": len(candidates), "classified": len(results),
              "relevant_new": len(new_events),
              "distinct_new": len({e["cluster_id"] for e in new_events}),
              "alerts": len(alerts), "impacted_calls": len(impacted),
+             "cyclones_near_ports": 0 if cyclones is None else len(cyclones), "cyclone_alerts": cyclone_alerts,
              "classifier": classifier.name, "digest": str(digest), "summary": summary}
     return stats
+
+
+def _cyclones(cfg: dict, schedule, horizon: int, demo: bool):
+    """(storms in range, exposed calls, note). Storms is None when the section is off (or offline demo)."""
+    tcfg = cfg.get("weather", {}).get("cyclones", {})
+    if not tcfg.get("enabled") or demo:
+        return None, None, ""
+    from .weather import cyclone_exposure, cyclones_near_ports
+    try:
+        storms = cyclones_near_ports(cfg["ports"], tcfg.get("alert_radius_km", 1000), tcfg.get("close_radius_km", 300))
+    except Exception as e:  # noqa: BLE001  a slow/down GDACS must not break the daily run
+        log.warning("GDACS cyclone feed failed: %s", e)
+        return None, None, f"GDACS cyclone feed unavailable this run ({e})."
+    return storms, cyclone_exposure(storms, schedule, horizon), ""
+
+
+def _alert_cyclones(storms, calls, store: Store, webhook: str, horizon: int) -> int:
+    """One Teams card per storm, repeated only if its GDACS level changes or it moves within the close radius."""
+    if storms is None or storms.empty:
+        return 0
+    sent = 0
+    for _, r in storms.iterrows():
+        key = f"{r['eventid']}:{r['alert']}:{r['proximity']}"
+        if store.cyclone_alerted(key):
+            continue
+        mine = calls[calls["eventid"] == r["eventid"]] if calls is not None and not calls.empty else None
+        exp = f"{mine['vessel'].nunique()} vessels calling in-range ports in the next {horizon} days" \
+            if mine is not None and not mine.empty else ""
+        if send_cyclone_alert(r.to_dict(), webhook, exp):
+            store.mark_cyclone_alerted(key)
+            sent += 1
+    return sent

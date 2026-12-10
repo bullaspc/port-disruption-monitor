@@ -206,3 +206,49 @@ def test_cyclones_keep_current_storms_with_nearest_port(monkeypatch):
     assert tc["name"].tolist() == ["SHAHEEN-26"]
     assert tc.iloc[0]["nearest"] == "Duqm" and tc.iloc[0]["distance_km"] < 100
     assert tc.iloc[0]["wind_kn"] == 100
+
+
+def _storm_df(alert="Orange", lat=18.5, lon=58.5):
+    import pandas as pd
+    return pd.DataFrame([{"name": "SHAHEEN-26", "eventid": 7, "episodeid": 1, "lat": lat, "lon": lon,
+                          "alert": alert, "wind_kmh": 185, "wind_kn": 100, "category": "Category 3",
+                          "nearest": "Duqm", "distance_km": 150, "updated": "t",
+                          "report": "https://www.gdacs.org/report"}])
+
+
+def test_cyclone_digest_and_teams_dedup(cfg, monkeypatch):
+    from port_monitor import pipeline, weather
+
+    level = {"alert": "Orange"}
+    monkeypatch.setattr(weather, "fetch_cyclones", lambda places: _storm_df(level["alert"]))
+    cards = []
+    monkeypatch.setattr(pipeline, "send_cyclone_alert", lambda storm, url, exp="": cards.append((storm, exp)) or True)
+    monkeypatch.setattr(pipeline, "send_teams_alert", lambda *a, **k: True)
+    monkeypatch.setenv(cfg["alerts"]["teams_webhook_env"], "https://example.invalid/hook")
+
+    def live_run():  # demo news (offline) but with the cyclone step switched on
+        orig = pipeline._cyclones
+        monkeypatch.setattr(pipeline, "_cyclones", lambda c, s, h, demo: orig(c, s, h, False))
+        return run(cfg, demo=True, use_llm=False)
+
+    stats = live_run()
+    assert stats["cyclones_near_ports"] == 1 and stats["cyclone_alerts"] == 1
+    storm, exposure = cards[0]
+    assert storm["nearest"] == "Duqm" and "Duqm" in [p["name"] for p in storm["ports_in_range"]]
+    html_doc = open(stats["digest"], encoding="utf-8").read()
+    assert "Tropical cyclones near monitored ports" in html_doc and "SHAHEEN-26" in html_doc
+    assert "SHAHEEN-26" in stats["summary"]
+
+    assert live_run()["cyclone_alerts"] == 0        # same storm, same level: no repeat
+    level["alert"] = "Red"
+    assert live_run()["cyclone_alerts"] == 1        # escalation: alert again
+
+
+def test_cyclone_feed_down_keeps_run_going(cfg, monkeypatch):
+    from port_monitor import pipeline, weather
+
+    def boom(places):
+        raise TimeoutError("GDACS timed out")
+    monkeypatch.setattr(weather, "fetch_cyclones", boom)
+    storms, calls, note = pipeline._cyclones(cfg, None, 10, demo=False)
+    assert storms is None and "unavailable" in note

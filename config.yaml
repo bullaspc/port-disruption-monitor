@@ -29,7 +29,8 @@ weather:
     warning: {wind_kn: 34, gust_kn: 41, wave_m: 3.5, visibility_km: 0.5}
   cyclones:
     enabled: true
-    alert_radius_km: 1000           # highlight storms closer than this to a monitored port
+    alert_radius_km: 1000           # dashboard banner, digest section and Teams alert within this range
+    close_radius_km: 300            # Teams re-alerts when a storm moves this close, or its GDACS level rises
 
 alerts:
   severity_threshold: 4             # immediate alert at or above this severity
