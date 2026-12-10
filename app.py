@@ -1,5 +1,7 @@
 """Streamlit dashboard:  streamlit run app.py"""
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
@@ -183,30 +185,67 @@ def port_weather():
 
 
 @st.cache_data(ttl=WX_TTL, show_spinner=False)
-def cyclones():
+def cyclone_list():
     try:
-        tc = fetch_cyclones(cfg["ports"])
+        return fetch_cyclones(cfg["ports"]), None
     except Exception as e:  # noqa: BLE001
-        return pd.DataFrame(), [], str(e)
-    shapes = []
-    for _, r in tc.iterrows():
+        return pd.DataFrame(), str(e)
+
+
+@st.cache_data(ttl=WX_TTL, show_spinner=False)
+def cyclone_shape(eventid, episodeid) -> dict:
+    """Cached per storm/episode. Raises on failure, and Streamlit does not cache exceptions,
+    so a slow GDACS answer no longer hides the track until the next refresh."""
+    return fetch_cyclone_geometry(eventid, episodeid)
+
+
+TRACK_RETRY_S = 300   # after a failed track download, wait this long before blocking a rerun again
+
+
+def cyclones():
+    tc, err = cyclone_list()
+    if err or tc.empty:
+        return tc, [], err, []
+    failed_at = st.session_state.setdefault("tc_track_failed", {})
+    now = time.time()
+    todo = [r for _, r in tc.iterrows()
+            if now - failed_at.get((r["eventid"], r["episodeid"]), 0) > TRACK_RETRY_S]
+
+    def one(r):
         try:
-            shapes.append({"name": r["name"], **fetch_cyclone_geometry(r["eventid"], r["episodeid"])})
-        except Exception:  # noqa: BLE001  (track is a nice-to-have; the storm centre is still shown)
-            pass
-    return tc, shapes, None
+            return r, cyclone_shape(r["eventid"], r["episodeid"]), None
+        except Exception as e:  # noqa: BLE001  (track is a nice-to-have; the storm centre is still shown)
+            return r, None, e
+
+    todo_keys = {(r["eventid"], r["episodeid"]) for r in todo}
+    shapes = []
+    missing = [r["name"] for _, r in tc.iterrows() if (r["eventid"], r["episodeid"]) not in todo_keys]
+    with st.spinner("Loading cyclone tracks from GDACS..."), ThreadPoolExecutor(max_workers=4) as pool:
+        for r, shape, e in pool.map(one, todo):
+            if shape is not None:
+                failed_at.pop((r["eventid"], r["episodeid"]), None)
+                shapes.append({"name": r["name"], **shape})
+            else:
+                failed_at[(r["eventid"], r["episodeid"])] = now
+                missing.append(r["name"])
+    return tc, shapes, None, missing
 
 
 layers = []
 wx, wx_err = port_weather() if show_wx else (pd.DataFrame(), None)
-tc, tc_shapes, tc_err = cyclones() if show_tc else (pd.DataFrame(), [], None)
+tc, tc_shapes, tc_err, tc_missing = cyclones() if show_tc else (pd.DataFrame(), [], None, [])
 
-for shape in tc_shapes:  # cone / wind field / track below the markers
-    polys = pd.DataFrame([{"ring": p["ring"], "tip": f"{shape['name']} · {p['kind']}"} for p in shape["polygons"]])
+for shape in tc_shapes:  # wind buffers, then forecast cone, then track - all below the markers
+    winds = pd.DataFrame([{"ring": p["ring"], "tip": f"{shape['name']} · {p['kind']}",
+                           "color": TC_RGB.get(p["level"], [107, 114, 128]) + [22]} for p in shape["winds"]])
+    cones = pd.DataFrame([{"ring": p["ring"], "tip": f"{shape['name']} · {p['kind']}"} for p in shape["cones"]])
     paths = pd.DataFrame([{"path": p, "tip": f"{shape['name']} track"} for p in shape["paths"]])
-    if not polys.empty:
-        layers.append(pdk.Layer("PolygonLayer", polys, get_polygon="ring", get_fill_color=[239, 68, 68, 25],
-                                get_line_color=[239, 68, 68, 120], line_width_min_pixels=1, pickable=True))
+    if not winds.empty:
+        layers.append(pdk.Layer("PolygonLayer", winds, get_polygon="ring", get_fill_color="color",
+                                stroked=False, pickable=True))
+    if not cones.empty:
+        layers.append(pdk.Layer("PolygonLayer", cones, get_polygon="ring", get_fill_color=[239, 68, 68, 40],
+                                get_line_color=[239, 68, 68, 160], line_width_min_pixels=1.5, pickable=True))
     if not paths.empty:
         layers.append(pdk.Layer("PathLayer", paths, get_path="path", get_color=[127, 29, 29],
                                 width_min_pixels=2, pickable=True))
@@ -263,7 +302,9 @@ def map_legend(weather: bool, cyclones: bool) -> str:
                     + '<span style="display:inline-block;width:18px;border-top:2px solid rgb(127,29,29);'
                       'vertical-align:middle;margin:0 3px 0 10px"></span>track'
                     + '<span style="display:inline-block;width:14px;height:10px;background:rgba(239,68,68,.15);'
-                      'border:1px solid rgba(239,68,68,.5);vertical-align:middle;margin:0 3px 0 10px"></span>forecast cone')
+                      'border:1px solid rgba(239,68,68,.5);vertical-align:middle;margin:0 3px 0 10px"></span>forecast cone'
+                    + '<span style="display:inline-block;width:14px;height:10px;background:rgba(249,115,22,.12);'
+                      'vertical-align:middle;margin:0 3px 0 10px"></span>wind buffers (alert colour)')
     return ('<div style="font-size:12px;line-height:1.9;color:#374151">'
             + "<br>".join(rows) + '<br><span style="color:#6b7280">Weather: Open-Meteo · cyclones: GDACS</span></div>')
 
@@ -283,6 +324,9 @@ if show_tc:
         st.warning(f"GDACS cyclone feed unavailable ({tc_err}). Retrying in {WX_TTL // 60} min.")
     elif tc.empty:
         st.write("No active tropical cyclones worldwide (GDACS).")
+    if tc_missing:
+        st.caption(f"⚠️ Track and forecast cone not loaded for {', '.join(tc_missing)}: GDACS did not answer "
+                   f"in time. Retried automatically after {TRACK_RETRY_S // 60} min.")
     else:
         close = tc[tc["distance_km"] <= radius]
         for _, r in close.iterrows():

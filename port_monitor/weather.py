@@ -181,28 +181,42 @@ def fetch_cyclones(places: list[dict], days: int = 10, timeout: int = 25) -> pd.
     return pd.DataFrame(rows).sort_values("distance_km") if rows else pd.DataFrame()
 
 
-def fetch_cyclone_geometry(eventid, episodeid, timeout: int = 25) -> dict:
-    """Observed/forecast track (lines) and forecast cone / wind-field polygons for one storm."""
-    r = requests.get(GDACS_GEOM_URL, headers=UA, timeout=timeout,
-                     params={"eventtype": "TC", "eventid": eventid, "episodeid": episodeid})
-    r.raise_for_status()
-    paths, polygons, points = [], [], []
+def fetch_cyclone_geometry(eventid, episodeid, timeout: int = 90, retries: int = 1) -> dict:
+    """Observed/forecast track (lines), forecast cone and wind-buffer polygons for one storm.
+
+    GDACS answers this endpoint in anything from ~5 s to ~90 s, so the timeout is generous and a
+    timed-out call is retried once. Per-point circles (Point_Polygon_Point_*) are skipped: they
+    only clutter the map.
+    """
+    for attempt in range(retries + 1):
+        try:
+            r = requests.get(GDACS_GEOM_URL, headers=UA, timeout=timeout,
+                             params={"eventtype": "TC", "eventid": eventid, "episodeid": episodeid})
+            r.raise_for_status()
+            break
+        except requests.Timeout:
+            if attempt == retries:
+                raise
+    paths, cones, winds, points = [], [], [], []
     for f in r.json().get("features", []):
         g, cls = f.get("geometry") or {}, str(f["properties"].get("Class", ""))
         t, coords = g.get("type"), g.get("coordinates")
-        if t == "LineString":
+        if t in ("Polygon", "MultiPolygon"):
+            rings = [coords[0]] if t == "Polygon" else [poly[0] for poly in coords]
+            if cls == "Poly_Cones":
+                cones.extend({"ring": ring, "kind": "forecast cone"} for ring in rings)
+            elif cls.startswith("Poly_"):                     # Poly_Green / Poly_Orange / Poly_Red
+                level = cls.removeprefix("Poly_")
+                winds.extend({"ring": ring, "kind": f"{level} wind buffer", "level": level} for ring in rings)
+        elif t == "LineString":
             paths.append(coords)
         elif t == "MultiLineString":
             paths.extend(coords)
-        elif t == "Polygon":
-            polygons.append({"ring": coords[0], "kind": cls})
-        elif t == "MultiPolygon":
-            polygons.extend({"ring": poly[0], "kind": cls} for poly in coords)
-        elif t == "Point" and "Point_" in cls:
+        elif t == "Point" and "Point_" in cls and cls != "Point_Centroid":
             points.append(coords[:2])
     if not paths and len(points) > 1:  # some episodes only carry track points: join them
         paths.append(points)
-    return {"paths": paths, "polygons": polygons}
+    return {"paths": paths, "cones": cones, "winds": winds, "polygons": cones + winds}
 
 
 def cyclones_near_ports(places: list[dict], radius_km: float, close_km: float = 300) -> pd.DataFrame:
