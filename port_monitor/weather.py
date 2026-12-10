@@ -95,22 +95,49 @@ def fetch_port_weather(places: list[dict], thresholds: dict | None = None, timeo
     return df
 
 
+def weather_reasons(row, thresholds: dict, level: str) -> list[str]:
+    """Which limits of one level ('watch' or 'warning') the row breaches, e.g. ['gusts 45 kn ≥ 41']."""
+    t, out = thresholds[level], []
+    for col, key, label, unit in (("wind_kn", "wind_kn", "wind", "kn"), ("gust_kn", "gust_kn", "gusts", "kn"),
+                                  ("wave_m", "wave_m", "waves", "m")):
+        if _ge(row.get(col), t[key]):
+            out.append(f"{label} {row[col]:g} {unit} ≥ {t[key]:g}")
+    vis = row.get("visibility_km")
+    if vis is not None and not pd.isna(vis) and vis < t["visibility_km"]:
+        out.append(f"visibility {vis:g} km < {t['visibility_km']:g}")
+    if level == "watch" and (row.get("weather_code") or 0) >= 95:
+        out.append("thunderstorm")
+    return out
+
+
 def weather_risk(row, thresholds: dict) -> str:
     """'warning' / 'watch' / 'ok' from wind, gusts, waves, visibility and thunderstorms."""
-    def breaches(level):
-        t = thresholds[level]
-        checks = [
-            _ge(row.get("wind_kn"), t["wind_kn"]), _ge(row.get("gust_kn"), t["gust_kn"]),
-            _ge(row.get("wave_m"), t["wave_m"]),
-            row.get("visibility_km") is not None and not pd.isna(row.get("visibility_km"))
-            and row["visibility_km"] < t["visibility_km"],
-        ]
-        return any(checks)
-    if breaches("warning"):
+    if weather_reasons(row, thresholds, "warning"):
         return "warning"
-    if breaches("watch") or (row.get("weather_code") or 0) >= 95:
+    if weather_reasons(row, thresholds, "watch"):
         return "watch"
     return "ok"
+
+
+def weather_alerts(wx: pd.DataFrame, thresholds: dict | None = None) -> pd.DataFrame:
+    """Ports on watch or warning, warnings first, with a readable 'reasons' column."""
+    thresholds = thresholds or DEFAULT_THRESHOLDS
+    if wx.empty:
+        return wx
+    out = wx[wx["risk"] != "ok"].copy()
+    out["reasons"] = [", ".join(weather_reasons(r, thresholds, r["risk"])) for _, r in out.iterrows()]
+    return out.sort_values("risk", key=lambda c: c.map({"warning": 0, "watch": 1}))
+
+
+def weather_exposure(alerts: pd.DataFrame, schedule: pd.DataFrame, hours: int = 48) -> pd.DataFrame:
+    """Scheduled calls at alerted ports with an ETA in the next `hours`."""
+    if alerts.empty or schedule is None or schedule.empty:
+        return pd.DataFrame()
+    now = pd.Timestamp.now(tz="UTC")
+    calls = schedule[(schedule["eta"] >= now - pd.Timedelta(hours=12)) &
+                     (schedule["eta"] <= now + pd.Timedelta(hours=hours)) &
+                     (schedule["port_unlocode"].isin(alerts["unlocode"]))]
+    return calls[["vessel", "voyage", "port_unlocode", "port_name", "eta"]].sort_values("eta")
 
 
 def _ge(v, limit) -> bool:

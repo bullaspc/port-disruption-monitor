@@ -23,10 +23,21 @@ def cyclone_lines(cyclones: pd.DataFrame | None) -> list[str]:
             for _, r in cyclones.iterrows()]
 
 
+def weather_lines(alerts: pd.DataFrame | None) -> list[str]:
+    if alerts is None or alerts.empty:
+        return []
+    out = []
+    for level in ("warning", "watch"):
+        a = alerts[alerts["risk"] == level]
+        if not a.empty:
+            out.append(f"Weather {level} at " + "; ".join(f"{r['name']} ({r['reasons']})" for _, r in a.iterrows()) + ".")
+    return out
+
+
 def executive_summary(events: pd.DataFrame, impacted: pd.DataFrame, model: str,
-                      cyclones: pd.DataFrame | None = None) -> str:
+                      cyclones: pd.DataFrame | None = None, weather: pd.DataFrame | None = None) -> str:
     leaders = events.drop_duplicates("cluster_id")
-    storms = cyclone_lines(cyclones)
+    storms = cyclone_lines(cyclones) + weather_lines(weather)
     if leaders.empty and not storms:
         return "No relevant disruptions detected in the period."
     lines = [f"- [S{r.severity}] {r.port_name or r.chokepoint}: {r.summary} Impact: {r.operational_impact}"
@@ -52,7 +63,8 @@ def executive_summary(events: pd.DataFrame, impacted: pd.DataFrame, model: str,
 
 def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out_dir: str,
                  cyclones: pd.DataFrame | None = None, cyclone_calls: pd.DataFrame | None = None,
-                 cyclone_note: str = "") -> Path:
+                 cyclone_note: str = "", weather: pd.DataFrame | None = None,
+                 weather_calls: pd.DataFrame | None = None, weather_note: str = "") -> Path:
     """cyclones=None leaves the cyclone section out (e.g. offline demo); cyclone_note explains a gap."""
     leaders = events.drop_duplicates("cluster_id")
     now = datetime.now(timezone.utc)
@@ -73,6 +85,7 @@ def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out
         for r in impacted.itertuples()) if not impacted.empty else "<tr><td colspan=6>None</td></tr>"
 
     tc_html = _cyclone_section(cyclones, cyclone_calls, cyclone_note)
+    wx_html = _weather_section(weather, weather_calls, weather_note)
 
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>Port disruption digest {now:%Y-%m-%d}</title><style>
@@ -85,6 +98,7 @@ small{{color:#4b5563}}</style></head><body>
 <h1>Middle East port disruption digest &middot; {now:%d %b %Y}</h1>
 <div class="summary">{html.escape(summary)}</div>
 {tc_html}
+{wx_html}
 <h2>Disruptions ({len(leaders)})</h2>
 <table><tr><th>Sev</th><th>Location</th><th>Type</th><th>Status</th><th>Event</th><th>Published (UTC)</th></tr>{ev_rows}</table>
 <h2>Exposed vessel calls</h2>
@@ -121,6 +135,55 @@ def _cyclone_section(cyclones, calls, note: str) -> str:
                  f"<td><a href='{html.escape(str(r['report']))}'>GDACS</a></td></tr>")
     return head + ("<table><tr><th>Storm</th><th>GDACS</th><th>Intensity</th><th>Ports in range</th>"
                    f"<th>Calls exposed</th><th></th></tr>{rows}</table>")
+
+
+WX_COLOR = {"warning": "#dc2626", "watch": "#d97706"}
+
+
+def _calls_text(calls: pd.DataFrame, limit: int = 6) -> str:
+    if calls is None or calls.empty:
+        return "none scheduled"
+    calls = calls.sort_values("eta")
+    txt = ", ".join(f"{c.vessel} {c.eta:%d %b %H:%M}" for c in calls.head(limit).itertuples())
+    return txt + (f" +{len(calls) - limit} more" if len(calls) > limit else "")
+
+
+def _weather_section(alerts, calls, note: str) -> str:
+    if alerts is None and not note:
+        return ""
+    head = "<h2>&#9928;&#65039; Severe weather at ports</h2>"
+    if note:
+        return head + f"<p><small>{html.escape(note)}</small></p>"
+    if alerts.empty:
+        return head + "<p>No port on watch or warning.</p>"
+    calls = calls if calls is not None else pd.DataFrame()
+    rows = ""
+    for _, r in alerts.iterrows():
+        mine = calls[calls["port_unlocode"] == r["unlocode"]] if not calls.empty else calls
+        rows += (f"<tr><td><span class='sev' style='background:{WX_COLOR[r['risk']]}'>{r['risk']}</span></td>"
+                 f"<td><b>{html.escape(str(r['name']))}</b></td>"
+                 f"<td>{html.escape(str(r['emoji']))} {html.escape(str(r['conditions']))}, {r['temp_c']:g}&deg;C</td>"
+                 f"<td>{html.escape(r['reasons'])}</td><td>{html.escape(_calls_text(mine))}</td></tr>")
+    return head + ("<table><tr><th>Level</th><th>Port</th><th>Now</th><th>Why</th>"
+                   f"<th>Calls due</th></tr>{rows}</table>")
+
+
+def send_weather_alert(alerts: pd.DataFrame, webhook_url: str, calls: pd.DataFrame | None = None,
+                       hours: int = 48) -> bool:
+    """One Teams card listing every port newly on weather watch/warning this run."""
+    calls = calls if calls is not None else pd.DataFrame()
+    worst = "warning" if (alerts["risk"] == "warning").any() else "watch"
+    body = [{"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": True,
+             "text": f"{'🔴' if worst == 'warning' else '🟠'} Weather {worst}: "
+                     + ", ".join(alerts["name"].astype(str))}]
+    for _, r in alerts.iterrows():
+        mine = calls[calls["port_unlocode"] == r["unlocode"]] if not calls.empty else calls
+        body.append({"type": "TextBlock", "wrap": True, "spacing": "Medium",
+                     "text": f"**{r['name']}** – {r['risk'].upper()} · {r['emoji']} {r['conditions']}, {r['temp_c']:g}°C"})
+        body.append({"type": "FactSet", "facts": [
+            {"title": "Why", "value": r["reasons"]},
+            {"title": f"Calls next {hours}h", "value": _calls_text(mine)}]})
+    return _post_card({"type": "AdaptiveCard", "version": "1.4", "body": body}, webhook_url)
 
 
 def send_cyclone_alert(storm: dict, webhook_url: str, exposure: str = "") -> bool:

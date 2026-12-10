@@ -259,3 +259,55 @@ def test_weather_emoji():
     assert weather_emoji(0) == "☀️" and weather_emoji(95) == "⛈️" and weather_emoji(63) == "🌧️"
     assert weather_emoji(0, visibility_km=1.0) == "🌫️"      # clear sky but dust/haze
     assert weather_emoji(None) == "❔"
+
+
+def _wx_df():
+    import pandas as pd
+    from port_monitor import weather
+    rows = [
+        {"name": "Jebel Ali", "unlocode": "AEJEA", "lat": 25.0, "lon": 55.1, "conditions": "Clear",
+         "weather_code": 0, "temp_c": 31.0, "wind_kn": 38.0, "gust_kn": 47.0, "wind_dir": 320,
+         "wave_m": 2.6, "visibility_km": 4.0, "observed": "t"},                     # warning (shamal)
+        {"name": "Dammam", "unlocode": "SADMM", "lat": 26.5, "lon": 50.2, "conditions": "Overcast",
+         "weather_code": 3, "temp_c": 22.0, "wind_kn": 10.0, "gust_kn": 14.0, "wind_dir": 0,
+         "wave_m": 0.4, "visibility_km": 1.2, "observed": "t"},                     # watch (dust)
+        {"name": "Jeddah", "unlocode": "SAJED", "lat": 21.5, "lon": 39.2, "conditions": "Clear",
+         "weather_code": 0, "temp_c": 29.0, "wind_kn": 8.0, "gust_kn": 12.0, "wind_dir": 0,
+         "wave_m": 0.5, "visibility_km": 20.0, "observed": "t"},                    # ok
+    ]
+    df = pd.DataFrame(rows)
+    df["risk"] = df.apply(lambda r: weather.weather_risk(r, weather.DEFAULT_THRESHOLDS), axis=1)
+    df["emoji"] = [weather.weather_emoji(c, v) for c, v in zip(df["weather_code"], df["visibility_km"])]
+    return df
+
+
+def test_weather_alerts_reasons():
+    from port_monitor.weather import weather_alerts
+    a = weather_alerts(_wx_df())
+    assert a["name"].tolist() == ["Jebel Ali", "Dammam"]                 # ok port dropped, warning first
+    assert a.iloc[0]["reasons"] == "wind 38 kn ≥ 34, gusts 47 kn ≥ 41"
+    assert a.iloc[1]["reasons"] == "visibility 1.2 km < 2"
+
+
+def test_weather_digest_and_teams_once_per_day(cfg, monkeypatch):
+    from port_monitor import pipeline, weather
+
+    monkeypatch.setattr(weather, "fetch_port_weather", lambda places, thresholds=None: _wx_df())
+    cards = []
+    monkeypatch.setattr(pipeline, "send_weather_alert", lambda a, url, calls=None, hours=48: cards.append((a, calls)) or True)
+    monkeypatch.setattr(pipeline, "send_teams_alert", lambda *a, **k: True)
+    monkeypatch.setenv(cfg["alerts"]["teams_webhook_env"], "https://example.invalid/hook")
+    cfg["weather"]["cyclones"]["enabled"] = False
+    orig = pipeline._port_weather
+    monkeypatch.setattr(pipeline, "_port_weather", lambda c, s, demo: orig(c, s, False))
+
+    stats = run(cfg, demo=True, use_llm=False)
+    assert stats["weather_alert_ports"] == 2 and stats["weather_alerts"] == 1   # only the warning goes to Teams
+    alerts, calls = cards[0]
+    assert alerts["name"].tolist() == ["Jebel Ali"]
+    assert set(calls["port_unlocode"]) <= {"AEJEA", "SADMM"} and not calls.empty   # demo schedule: calls in 48h
+    doc = open(stats["digest"], encoding="utf-8").read()
+    assert "Severe weather at ports" in doc and "Dammam" in doc and "visibility 1.2 km" in doc
+    assert "Weather warning at Jebel Ali" in stats["summary"]
+
+    assert run(cfg, demo=True, use_llm=False)["weather_alerts"] == 0          # same day, same level: no repeat

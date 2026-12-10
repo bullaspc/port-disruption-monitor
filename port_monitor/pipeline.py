@@ -13,7 +13,7 @@ from .config import port_lookup
 from .dedupe import assign_cluster, drop_seen
 from .filters import prefilter
 from .impact import exposed_vessels, find_impacted, load_schedule
-from .report import build_digest, executive_summary, send_cyclone_alert, send_teams_alert
+from .report import build_digest, executive_summary, send_cyclone_alert, send_teams_alert, send_weather_alert
 from .store import Store, write_bigquery
 
 log = logging.getLogger(__name__)
@@ -71,8 +71,10 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     out_dir = str(out_dir)
     horizon = cfg["pipeline"]["impact_horizon_days"]
     cyclones, cyclone_calls, cyclone_note = _cyclones(cfg, schedule, horizon, demo)
-    summary = executive_summary(events_df, impacted, cfg["llm"]["model"], cyclones)
-    digest = build_digest(events_df, impacted, summary, out_dir, cyclones, cyclone_calls, cyclone_note)
+    weather, weather_calls, weather_note = _port_weather(cfg, schedule, demo)
+    summary = executive_summary(events_df, impacted, cfg["llm"]["model"], cyclones, weather)
+    digest = build_digest(events_df, impacted, summary, out_dir, cyclones, cyclone_calls, cyclone_note,
+                          weather, weather_calls, weather_note)
     if not impacted.empty:
         impacted.to_csv(Path(out_dir) / "impacted_calls.csv", index=False)
 
@@ -93,14 +95,16 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
                 sent.append(e["uid"])
         store.mark_alerted(sent)
         cyclone_alerts = _alert_cyclones(cyclones, cyclone_calls, store, webhook, horizon)
+        weather_alerted = _alert_weather(cfg, weather, weather_calls, store, webhook)
     else:
-        cyclone_alerts = 0
+        cyclone_alerts = weather_alerted = 0
 
     stats = {"collected": len(raw), "candidates": len(candidates), "classified": len(results),
              "relevant_new": len(new_events),
              "distinct_new": len({e["cluster_id"] for e in new_events}),
              "alerts": len(alerts), "impacted_calls": len(impacted),
              "cyclones_near_ports": 0 if cyclones is None else len(cyclones), "cyclone_alerts": cyclone_alerts,
+             "weather_alert_ports": 0 if weather is None else len(weather), "weather_alerts": weather_alerted,
              "classifier": classifier.name, "digest": str(digest), "summary": summary}
     return stats
 
@@ -125,13 +129,43 @@ def _alert_cyclones(storms, calls, store: Store, webhook: str, horizon: int) -> 
         return 0
     sent = 0
     for _, r in storms.iterrows():
-        key = f"{r['eventid']}:{r['alert']}:{r['proximity']}"
-        if store.cyclone_alerted(key):
+        key = f"tc:{r['eventid']}:{r['alert']}:{r['proximity']}"
+        if store.alert_sent(key):
             continue
         mine = calls[calls["eventid"] == r["eventid"]] if calls is not None and not calls.empty else None
         exp = f"{mine['vessel'].nunique()} vessels calling in-range ports in the next {horizon} days" \
             if mine is not None and not mine.empty else ""
         if send_cyclone_alert(r.to_dict(), webhook, exp):
-            store.mark_cyclone_alerted(key)
+            store.mark_alert_sent(key)
             sent += 1
     return sent
+
+
+def _port_weather(cfg: dict, schedule, demo: bool):
+    """(ports on watch/warning, calls due there, note). None = section off (or offline demo)."""
+    wcfg = cfg.get("weather", {})
+    if not wcfg.get("enabled") or demo:
+        return None, None, ""
+    from .weather import fetch_port_weather, weather_alerts, weather_exposure
+    try:
+        alerts = weather_alerts(fetch_port_weather(cfg["ports"], wcfg.get("thresholds")), wcfg.get("thresholds"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("Port weather failed: %s", e)
+        return None, None, f"Port weather unavailable this run ({e})."
+    return alerts, weather_exposure(alerts, schedule, wcfg.get("alerts", {}).get("exposure_hours", 48)), ""
+
+
+def _alert_weather(cfg: dict, alerts, calls, store: Store, webhook: str) -> int:
+    """One Teams card per run for ports newly at/above teams_min_risk; each port+level at most once a day."""
+    if alerts is None or alerts.empty:
+        return 0
+    acfg = cfg.get("weather", {}).get("alerts", {})
+    levels = ["warning"] if acfg.get("teams_min_risk", "warning") == "warning" else ["warning", "watch"]
+    today = datetime.now(timezone.utc).date()
+    new = alerts[alerts["risk"].isin(levels)]
+    new = new[[not store.alert_sent(f"wx:{u}:{r}:{today}") for u, r in zip(new["unlocode"], new["risk"])]]
+    if new.empty or not send_weather_alert(new, webhook, calls, acfg.get("exposure_hours", 48)):
+        return 0
+    for u, r in zip(new["unlocode"], new["risk"]):
+        store.mark_alert_sent(f"wx:{u}:{r}:{today}")
+    return len(new)
