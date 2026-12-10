@@ -46,7 +46,7 @@ sources:
     # files    = raw GKG 15-minute files (free, no key; ~4 MB each, 96 files for 24h)
     # bigquery = gdelt-bq.gdeltv2.gkg_partitioned (needs GCP credentials; billed per GB scanned)
     # files/bigquery match on GKG geocoded locations near your ports + themes, not keywords.
-    mode: api
+    mode: files
     terms_per_query: 8              # GDELT limits query length; place names + aliases are batched
     maxrecords: 250                 # API maximum per query
     context_terms: [port, shipping, vessel, tanker, cargo, terminal]
