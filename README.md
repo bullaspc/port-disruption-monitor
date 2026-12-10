@@ -56,7 +56,7 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 | Email | Dashboard → "📧 Email this digest". Add `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` (+ optional `EMAIL_FROM`, `EMAIL_TO`) to `.env` or the Streamlit Cloud secrets. |
 | Alerts | Teams channel → Workflows → *Post to a channel when a webhook request is received* → put the URL in `TEAMS_WEBHOOK_URL`. |
 | Weather & cyclones | Live, no API key. Port dots on the map show current wind (kn), gusts, waves, visibility from [Open-Meteo](https://open-meteo.com), coloured ok / watch / warning by `config.yaml → weather.thresholds`. Active tropical cyclones worldwide come from [GDACS](https://www.gdacs.org) with their track and forecast cone; storms within `weather.cyclones.alert_radius_km` of a port get a red banner, a section in the daily digest (ports in range + vessel calls due there) and a Teams card. Teams is re-alerted for the same storm only when its GDACS level changes or it comes within `close_radius_km`. Ports on weather watch/warning are listed in the digest (with the limit breached and calls due in `weather.alerts.exposure_hours`); ports at `teams_min_risk` (default warning) get one combined Teams card, at most once per port and level per day. Refreshed every `weather.refresh_minutes`; toggles in the sidebar. |
-| Sources | Direct RSS feeds in `config.yaml → sources.rss`; outlets without RSS (Reuters, Lloyd's List, TradeWinds, JOC) via `sources.google_news.sites` × `queries` (plus an open-web run of each query, and open-web-only `open_web_queries` for official UKMTO/JMIC/MARAD advisories); official UKMTO incidents straight from its JSON API (`sources.ukmto`, often blocked by Cloudflare on cloud hosts); GDELT batches port names + aliases filtered by GKG `themes`. The dashboard's "Sources searched" panel shows each feed's status. |
+| Sources | Direct RSS feeds in `config.yaml → sources.rss`; outlets without RSS (Reuters, Lloyd's List, TradeWinds, JOC) via `sources.google_news.sites` × `queries` (plus an open-web run of each query, and open-web-only `open_web_queries` for official UKMTO/JMIC/MARAD advisories); official UKMTO incidents straight from its JSON API (`sources.ukmto`, often blocked by Cloudflare on cloud hosts); GDELT (`sources.gdelt.mode`): `api` batches port names + aliases into the DOC API filtered by GKG `themes`; `files` reads GDELT's raw 15-minute GKG files (free, no key, ~4 MB each); `bigquery` queries `gdelt-bq.gdeltv2.gkg_partitioned` with your GCP credentials (only needed columns and daily partitions, capped by `max_bytes_billed`). The two GKG modes match on geocoded locations within `gkg.port_radius_km` of a port, a disruption theme and a shipping context, so they don't depend on the DOC API's rate limit. The dashboard's "Sources searched" panel shows each feed's status. |
 
 ## Scheduling
 
@@ -66,7 +66,7 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 
 ## Notes / limits
 
-- GDELT returns titles only. Set `pipeline.fetch_fulltext: true` and `pip install trafilatura` for article bodies (better classification).
+- GDELT returns titles only (GKG modes add the matched place, locations and themes as text). Set `pipeline.fetch_fulltext: true` and `pip install trafilatura` for article bodies (better classification).
 - Behind a corporate proxy, set `HTTPS_PROXY` in `.env`.
 - Security advisories (UKMTO, JMIC, MARAD) are the highest-signal sources but have no stable RSS. Add them as a scraper or a manual feed.
 - The heuristic classifier is a demo fallback only. Use Claude for real assessments.
@@ -79,7 +79,8 @@ run.py                 CLI
 app.py                 Streamlit dashboard
 config.yaml            ports, chokepoints, keywords, sources, thresholds
 port_monitor/
-  ingest.py            RSS, GDELT, sample loader, optional full-text
+  ingest.py            RSS, GDELT DOC API, sample loader, optional full-text
+  gdelt_gkg.py         GDELT GKG from raw 15-min files or BigQuery
   filters.py           gazetteer pre-filter
   dedupe.py            exact + near-duplicate clustering
   classify.py          Claude tool-use classifier + heuristic fallback

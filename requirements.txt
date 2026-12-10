@@ -7,5 +7,5 @@ streamlit>=1.46
 python-dotenv>=1.0
 # optional
 # trafilatura>=1.8           # full-text article extraction (pipeline.fetch_fulltext: true)
-# google-cloud-bigquery>=3.0 # storage.bigquery.enabled: true
+# google-cloud-bigquery>=3.0 # storage.bigquery.enabled: true, or sources.gdelt.mode: bigquery
 # pytest                     # tests

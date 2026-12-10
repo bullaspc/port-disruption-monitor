@@ -311,3 +311,60 @@ def test_weather_digest_and_teams_once_per_day(cfg, monkeypatch):
     assert "Weather warning at Jebel Ali" in stats["summary"]
 
     assert run(cfg, demo=True, use_llm=False)["weather_alerts"] == 0          # same day, same level: no repeat
+
+
+# ---------------------------------------------------------------- GDELT GKG (files / BigQuery)
+def _gkg_loc(name, lat, lon, typ="4"):
+    return f"{typ}#{name}#XX#XX##{lat}#{lon}#0#10"
+
+
+def test_gkg_filter_location_theme_and_context(cfg):
+    from port_monitor.gdelt_gkg import GkgFilter
+    f = GkgFilter(cfg)
+    jebel = _gkg_loc("Jebel Ali, Dubayy, United Arab Emirates", 25.02, 55.07)
+    a = f.article("20261210101500", "x.com", "https://x.com/port-congestion", "MARITIME_INCIDENT,5;",
+                  jebel, "Ships wait outside Dubai terminal")
+    assert a and a.query_qualified and a.title == "Ships wait outside Dubai terminal"
+    assert "Jebel Ali" in a.text and Gazetteer(cfg).is_candidate(a)      # place reaches the pre-filter
+    assert not f.article("20261210101500", "x.com", "https://x.com/a", "TAX_FNCACT_CONDUCTOR,1;",
+                         jebel, "Ships wait")                              # no disruption theme
+    assert not f.article("20261210101500", "x.com", "https://x.com/a", "STRIKE,1;",
+                         _gkg_loc("Paris, France", 48.85, 2.35), "Ships wait")  # nowhere near
+    assert not f.article("20261210101500", "x.com", "https://x.com/a", "STRIKE,1;",
+                         jebel, "Teachers walk out")                       # no shipping context
+    country = _gkg_loc("United Arab Emirates", 25.02, 55.07, typ="1")      # country centroid: too coarse
+    assert not f.article("20261210101500", "x.com", "https://x.com/port", "STRIKE,1;", country, "Port news")
+    assert not f.article("20261210101500", "x.com", "https://x.com/port", "STRIKE,1;", jebel,
+                         "Port news", translation="srclc:ara")             # english only by default
+
+
+def test_gkg_named_chokepoint_is_context(cfg):
+    from port_monitor.gdelt_gkg import GkgFilter
+    a = GkgFilter(cfg).article("20261210101500", "x.com", "https://x.com/a", "TERROR,1;", "",
+                               "Attacks near Hormuz to persist")
+    assert a and "Strait of Hormuz" in Gazetteer(cfg).tag(a).matched_chokepoints
+
+
+def test_gkg_file_urls_and_parse(cfg):
+    import io, zipfile
+    from datetime import datetime, timezone
+    from port_monitor.gdelt_gkg import GkgFilter, _parse_file, file_urls
+    urls = file_urls(cfg, now=datetime(2026, 12, 10, 11, 22, tzinfo=timezone.utc))
+    assert len(urls) == 96 and urls[0].endswith("/20261210110000.gkg.csv.zip")
+    assert urls[1].endswith("/20261210104500.gkg.csv.zip")
+    row = [""] * 27
+    row[1], row[3], row[4] = "20261210110000", "x.com", "https://x.com/port-strike"
+    row[8], row[10] = "STRIKE,3;", _gkg_loc("Jebel Ali, Dubayy, United Arab Emirates", 25.02, 55.07)
+    row[26] = "<PAGE_TITLE>Dockworkers strike at Jebel Ali</PAGE_TITLE>"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.gkg.csv", "\t".join(row) + "\n")
+    arts = _parse_file(buf.getvalue(), GkgFilter(cfg))
+    assert [a.title for a in arts] == ["Dockworkers strike at Jebel Ali"]
+
+
+def test_gkg_bigquery_sql(cfg):
+    from port_monitor.gdelt_gkg import bigquery_sql
+    sql = bigquery_sql(cfg)
+    assert "gdelt-bq.gdeltv2.gkg_partitioned" in sql and "_PARTITIONTIME" in sql
+    assert "MARITIME_INCIDENT" in sql and "@hours" in sql and "TranslationInfo" in sql

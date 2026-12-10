@@ -42,6 +42,11 @@ alerts:
 sources:
   gdelt:
     enabled: true
+    # api      = DOC 2.0 API: titles only, 1 request / 5 s, often HTTP 429 from cloud hosts
+    # files    = raw GKG 15-minute files (free, no key; ~4 MB each, 96 files for 24h)
+    # bigquery = gdelt-bq.gdeltv2.gkg_partitioned (needs GCP credentials; billed per GB scanned)
+    # files/bigquery match on GKG geocoded locations near your ports + themes, not keywords.
+    mode: api
     terms_per_query: 8              # GDELT limits query length; place names + aliases are batched
     maxrecords: 250                 # API maximum per query
     context_terms: [port, shipping, vessel, tanker, cargo, terminal]
@@ -50,6 +55,16 @@ sources:
     # Non-English titles come back untranslated, so the place-name filter only works for
     # languages your gazetteer aliases cover. Empty list = all languages.
     languages: [english]
+    gkg:                            # used by mode: files and mode: bigquery
+      port_radius_km: 25            # city/landmark location this close to a port counts as that port
+      chokepoint_radius_km: 75
+      context_themes: [MARITIME_INCIDENT, MARITIME_PIRACY, WB_167_PORTS]   # shipping context (or a context_term in title/URL, or a chokepoint)
+      translingual: false           # also GDELT's machine-translated non-English coverage
+      max_files: 96                 # files mode: cap on 15-min files (96 = 24h)
+      download_workers: 4
+      bigquery_project: null        # project billed for the query; null = default credentials
+      bigquery_table: gdelt-bq.gdeltv2.gkg_partitioned
+      max_bytes_billed: 20000000000 # query fails instead of scanning more than this (20 GB)
   # Official UKMTO incidents (JSON API behind ukmto.org/maritime-security-alerts).
   # Cloudflare blocks most cloud/data-centre IPs (e.g. Streamlit Cloud): expect HTTP 403 there;
   # works from an office/home network. The Google News "Official advisories" query is the backup.

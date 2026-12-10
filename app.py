@@ -10,6 +10,7 @@ from port_monitor.config import chokepoint_lookup, load_config, port_lookup
 from port_monitor.impact import exposed_vessels, find_impacted, load_schedule
 import json
 
+from port_monitor.gdelt_gkg import file_urls as gkg_file_urls
 from port_monitor.ingest import gdelt_requests, rss_feeds
 from port_monitor.pipeline import _cyclones, _port_weather, run
 from port_monitor.report import build_digest, executive_summary, send_email, smtp_configured
@@ -64,9 +65,17 @@ def show_sources():
                       for f in rss_feeds(cfg)]
         if cfg["sources"].get("ukmto", {}).get("enabled"):
             configured.append({"type": "Official", "name": "UKMTO incidents", "url": cfg["sources"]["ukmto"]["url"]})
-        if cfg["sources"]["gdelt"]["enabled"]:
+        gmode = cfg["sources"]["gdelt"].get("mode", "api")
+        if cfg["sources"]["gdelt"]["enabled"] and gmode == "api":
             configured += [{"type": "GDELT", "name": label, "url": url} for label, url in
                            gdelt_requests(cfg)]
+        elif cfg["sources"]["gdelt"]["enabled"] and gmode == "files":
+            urls = gkg_file_urls(cfg)
+            configured.append({"type": "GDELT", "name": f"GKG raw files ({len(urls)} x 15 min)",
+                               "url": "https://data.gdeltproject.org/gdeltv2/lastupdate.txt"})
+        elif cfg["sources"]["gdelt"]["enabled"]:
+            configured.append({"type": "GDELT", "name": "GKG via BigQuery",
+                               "url": "https://console.cloud.google.com/bigquery?p=gdelt-bq&d=gdeltv2&t=gkg_partitioned&page=table"})
         st.dataframe(pd.DataFrame(configured), column_config={"url": st.column_config.LinkColumn("url")},
                      hide_index=True, width="stretch")
         st.caption("Feeds and ports are edited in config.yaml. Article links are in the Events table.")

@@ -1,4 +1,4 @@
-"""News ingestion: RSS feeds, GDELT DOC API, and offline sample data."""
+"""News ingestion: RSS feeds, GDELT (DOC API, or GKG files/BigQuery in gdelt_gkg.py), and offline sample data."""
 from __future__ import annotations
 
 import json
@@ -262,5 +262,17 @@ def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None) -> lis
     if cfg["sources"].get("ukmto", {}).get("enabled"):
         articles += fetch_ukmto(cfg, since, fetch_log)
     if cfg["sources"]["gdelt"]["enabled"]:
-        articles += fetch_gdelt(cfg, fetch_log)
+        articles += fetch_gdelt_any(cfg, fetch_log)
     return articles
+
+
+def fetch_gdelt_any(cfg: dict, fetch_log: list | None = None) -> list[Article]:
+    """sources.gdelt.mode: api (DOC API), files (raw GKG 15-min files) or bigquery (GKG table)."""
+    from . import gdelt_gkg
+    mode = cfg["sources"]["gdelt"].get("mode", "api")
+    record = lambda entry, **kw: _record(fetch_log, entry, **kw)  # noqa: E731
+    if mode == "files":
+        return gdelt_gkg.fetch_gkg_files(cfg, record)
+    if mode == "bigquery":
+        return gdelt_gkg.fetch_gkg_bigquery(cfg, record)
+    return fetch_gdelt(cfg, fetch_log)
