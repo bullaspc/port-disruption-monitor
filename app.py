@@ -1,8 +1,6 @@
 """Streamlit dashboard:  streamlit run app.py"""
-import html
 import os
 from pathlib import Path
-from urllib.parse import quote
 
 import pandas as pd
 import pydeck as pdk
@@ -165,16 +163,6 @@ WX_RGB = {"ok": [22, 163, 74], "watch": [245, 158, 11], "warning": [220, 38, 38]
 TC_RGB = {"Green": [22, 163, 74], "Orange": [249, 115, 22], "Red": [185, 28, 28]}
 
 
-def emoji_icon(emoji: str, label: str) -> dict:
-    """Emoji + temperature as one inline SVG: deck.gl text layers cannot draw colour emoji or '°'."""
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="104">'
-           f'<text x="32" y="46" font-size="40" text-anchor="middle">{emoji}</text>'
-           '<text x="32" y="96" font-size="24" font-weight="700" font-family="Arial,sans-serif" '
-           'text-anchor="middle" fill="#0f172a" stroke="#fff" stroke-width="5" paint-order="stroke">'
-           f'{html.escape(label)}</text></svg>')
-    return {"url": "data:image/svg+xml;charset=utf-8," + quote(svg), "width": 64, "height": 104, "anchorY": 32}
-
-
 @st.cache_data(ttl=WX_TTL, show_spinner=False)
 def port_weather():
     """(DataFrame, error). Failures are cached too, so a dead API does not slow every rerun."""
@@ -220,17 +208,13 @@ layers.append(pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "radius", 
 if not wx.empty:
     w = wx.copy()
     w["color"] = w["risk"].map(WX_RGB)
-    w["label"] = w["temp_c"].round().astype("Int64").astype(str) + "°C"
-    w["icon"] = [emoji_icon(e, t) for e, t in zip(w["emoji"], w["label"])]
-    w["tip"] = (w["emoji"] + " " + w["name"] + " · " + w["conditions"] + " · " + w["temp_c"].astype(str) + "°C"
+    w["tip"] = (w["emoji"] + " " + w["name"] + " · " + w["temp_c"].astype(str) + "°C · " + w["conditions"]
                 + "\nWind " + w["wind_kn"].astype(str) + " kn, gusts " + w["gust_kn"].astype(str)
-                + " kn · waves " + w["wave_m"].astype(str) + " m · vis " + w["visibility_km"].astype(str) + " km")
-    # risk ring behind the emoji: green ok / amber watch / red warning
-    layers.append(pdk.Layer("ScatterplotLayer", w, get_position="[lon, lat]", get_fill_color=[255, 255, 255, 200],
-                            get_radius=1, radius_min_pixels=13, radius_max_pixels=13, stroked=True,
-                            get_line_color="color", line_width_min_pixels=2.5, pickable=True))
-    layers.append(pdk.Layer("IconLayer", w, get_position="[lon, lat]", get_icon="icon", get_size=1,
-                            size_min_pixels=34, size_max_pixels=34, pickable=True))
+                + " kn · waves " + w["wave_m"].astype(str) + " m · vis " + w["visibility_km"].astype(str) + " km"
+                + "\nWeather risk: " + w["risk"])
+    layers.append(pdk.Layer("ScatterplotLayer", w, get_position="[lon, lat]", get_fill_color="color",
+                            get_radius=1, radius_min_pixels=6, radius_max_pixels=6, stroked=True,
+                            get_line_color=[255, 255, 255], line_width_min_pixels=1.5, pickable=True))
 
 if not tc.empty:
     t = tc.copy()
@@ -243,14 +227,44 @@ if not tc.empty:
     layers.append(pdk.Layer("TextLayer", t, get_position="[lon, lat]", get_text="name", get_size=13,
                             get_color=[127, 29, 29], get_pixel_offset=[0, 20]))
 
+def map_legend(weather: bool, cyclones: bool) -> str:
+    """Legend under the map: one row per layer shown."""
+    def rgb(c):
+        return f"rgb({c[0]},{c[1]},{c[2]})"
+
+    def dot(c, size=10, ring="#fff", alpha=1.0):
+        return (f'<span style="display:inline-block;width:{size}px;height:{size}px;border-radius:50%;'
+                f'background:{rgb(c)};opacity:{alpha};border:1.5px solid {ring};vertical-align:middle;'
+                f'margin:0 3px 0 10px"></span>')
+
+    rows = ["<b>Disruptions</b> (big circles, size = severity)"
+            + "".join(dot(SEV_RGB[k], 8 + 2 * k, rgb(SEV_RGB[k]), 0.6) + f"S{k}" for k in range(1, 6))]
+    if weather:
+        t = wcfg.get("thresholds", {})
+        w, x = t.get("watch", {}), t.get("warning", {})
+        rows.append("<b>Port weather</b> (small dots, hover for details)"
+                    + dot(WX_RGB["ok"]) + "ok" + dot(WX_RGB["watch"])
+                    + f"watch: wind ≥{w.get('wind_kn')} kn, waves ≥{w.get('wave_m')} m, vis &lt;{w.get('visibility_km')} km or thunderstorm"
+                    + dot(WX_RGB["warning"])
+                    + f"warning: wind ≥{x.get('wind_kn')} kn, waves ≥{x.get('wave_m')} m, vis &lt;{x.get('visibility_km')} km")
+    if cyclones:
+        rows.append("<b>Tropical cyclones</b> (GDACS alert)"
+                    + "".join(dot(TC_RGB[k], 12, "#000") + k for k in ("Green", "Orange", "Red"))
+                    + '<span style="display:inline-block;width:18px;border-top:2px solid rgb(127,29,29);'
+                      'vertical-align:middle;margin:0 3px 0 10px"></span>track'
+                    + '<span style="display:inline-block;width:14px;height:10px;background:rgba(239,68,68,.15);'
+                      'border:1px solid rgba(239,68,68,.5);vertical-align:middle;margin:0 3px 0 10px"></span>forecast cone')
+    return ('<div style="font-size:12px;line-height:1.9;color:#374151">'
+            + "<br>".join(rows) + '<br><span style="color:#6b7280">Weather: Open-Meteo · cyclones: GDACS</span></div>')
+
+
 _, map_col, _ = st.columns([1, 3, 1])
 with map_col:
     st.pydeck_chart(pdk.Deck(map_style=None, initial_view_state=view_state, layers=layers,
                              tooltip={"text": "{tip}"}), height=300)
-    if show_wx:
-        st.caption("Ports: live weather and temperature; ring = green ok · amber watch · red warning "
-                   "(wind, waves, visibility — hover for details). "
-                   "Source: Open-Meteo." + (f" ⚠️ Weather unavailable: {wx_err}" if wx_err else ""))
+    st.markdown(map_legend(show_wx, show_tc), unsafe_allow_html=True)
+    if show_wx and wx_err:
+        st.caption(f"⚠️ Port weather unavailable: {wx_err}")
 
 if show_tc:
     radius = wcfg.get("cyclones", {}).get("alert_radius_km", 1000)
