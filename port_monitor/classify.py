@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Callable
 
 from .config import port_lookup
 from .models import EVENT_TYPES, STATUSES, Article
@@ -124,7 +125,10 @@ def get_classifier(cfg: dict, use_llm: bool = True):
     return HeuristicClassifier(cfg)
 
 
-def classify_all(articles: list[Article], classifier, max_workers: int = 4) -> list[tuple[Article, dict]]:
+def classify_all(articles: list[Article], classifier, max_workers: int = 4,
+                 progress: Callable[[int, int, str], None] | None = None) -> list[tuple[Article, dict]]:
+    """Results keep the input order. progress(done, total, title) runs on the calling thread
+    (Streamlit can only update the page from there), once per finished article."""
     def safe(a: Article):
         try:
             return a, classifier(a)
@@ -133,5 +137,11 @@ def classify_all(articles: list[Article], classifier, max_workers: int = 4) -> l
             return a, None
 
     workers = max_workers if isinstance(classifier, ClaudeClassifier) else 1
+    results: list = [None] * len(articles)
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        return [(a, r) for a, r in ex.map(safe, articles) if r is not None]
+        futures = {ex.submit(safe, a): i for i, a in enumerate(articles)}
+        for done, fut in enumerate(as_completed(futures), 1):
+            results[futures[fut]] = fut.result()
+            if progress:
+                progress(done, len(articles), fut.result()[0].title)
+    return [(a, r) for a, r in results if r is not None]

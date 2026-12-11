@@ -35,10 +35,17 @@ weather:
     alert_radius_km: 1000           # dashboard banner, digest section and Teams alert within this range
     close_radius_km: 300            # Teams re-alerts when a storm moves this close, or its GDACS level rises
 
+# Dashboard map: always opens on this view (it is not re-centred on the events shown).
+# Frames every port and chokepoint below, Suez/Haifa to Bab el-Mandeb, in the 300 px-high map.
+map: {latitude: 23, longitude: 45, zoom: 3.0}
+
 alerts:
   severity_threshold: 4             # immediate alert at or above this severity
   teams_webhook_env: TEAMS_WEBHOOK_URL   # env var holding a Teams Workflows webhook URL
 
+# Any feed, outlet or query can be switched off with `enabled: false` (a query then becomes
+# {query: '...', enabled: false}). The dashboard's Sources admin page edits this block too: its
+# settings are saved to output/sources_admin.json and take precedence until reset there.
 sources:
   gdelt:
     enabled: true

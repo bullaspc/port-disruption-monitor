@@ -6,6 +6,7 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 import requests
 
@@ -15,24 +16,43 @@ log = logging.getLogger(__name__)
 UA = {"User-Agent": "port-disruption-monitor/0.1"}
 GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
 GNEWS_URL = "https://news.google.com/rss/search"
+GDELT_PAUSE_S = 5
+# notify(row) is called before each request (row has no "status") and after it (with status + items)
+Notify = Callable[[dict], None]
+
+
+def _on(item: dict) -> bool:
+    return item.get("enabled", True)
+
+
+def enabled_queries(queries: dict | None) -> list[tuple[str, str]]:
+    """Query values are a string, or {query: ..., enabled: false} when switched off in Sources admin."""
+    out = []
+    for name, q in (queries or {}).items():
+        if isinstance(q, dict):
+            if not _on(q):
+                continue
+            q = q["query"]
+        out.append((name, q))
+    return out
 
 
 def rss_feeds(cfg: dict) -> list[dict]:
-    """Direct RSS feeds plus generated Google News site-search feeds."""
-    feeds = list(cfg["sources"].get("rss", []))
+    """Enabled direct RSS feeds plus generated Google News site-search feeds."""
+    feeds = [f for f in cfg["sources"].get("rss", []) if _on(f)]
     gn = cfg["sources"].get("google_news", {})
     if not gn.get("enabled"):
         return feeds
     days = max(1, round(cfg["pipeline"]["lookback_hours"] / 24))
     # Separate narrow queries instead of one big OR: each feed is capped at ~100 items.
-    targets = [(s["name"], f"site:{s['domain']} ") for s in gn.get("sites", [])]
+    targets = [(s["name"], f"site:{s['domain']} ") for s in gn.get("sites", []) if _on(s)]
     if gn.get("open_web", True):          # no site restriction: catches outlets not listed
         targets.append(("Open web", ""))
     for label, prefix in targets:
-        for qname, q in gn["queries"].items():
+        for qname, q in enabled_queries(gn.get("queries")):
             feeds.append(_gnews_feed(f"{label} - {qname}", f"{prefix}{q}", days))
     # Open-web only (not repeated per site): e.g. official advisories as reported by the press
-    for qname, q in gn.get("open_web_queries", {}).items():
+    for qname, q in enabled_queries(gn.get("open_web_queries")):
         feeds.append(_gnews_feed(qname, q, days))
     return feeds
 
@@ -48,19 +68,21 @@ def _utc(dt: datetime) -> datetime:
 
 
 # ---------------------------------------------------------------- RSS
-def fetch_rss(feeds: list[dict], since: datetime, fetch_log: list | None = None) -> list[Article]:
+def fetch_rss(feeds: list[dict], since: datetime, fetch_log: list | None = None,
+              notify: Notify | None = None) -> list[Article]:
     import feedparser
 
     out: list[Article] = []
     for feed in feeds:
         entry = {"type": "RSS", "name": feed["name"], "url": feed["url"]}
+        _starting(notify, entry)
         try:
             resp = requests.get(feed["url"], headers=UA, timeout=20)
             resp.raise_for_status()
             parsed = feedparser.parse(resp.content)
         except Exception as e:  # one bad feed must not kill the run
             log.warning("RSS %s failed: %s", feed["name"], e)
-            _record(fetch_log, entry, status=f"error: {e}"[:120], items=0)
+            _record(fetch_log, entry, notify, status=f"error: {e}"[:120], items=0)
             continue
         before = len(out)
         for e in parsed.entries:
@@ -79,13 +101,21 @@ def fetch_rss(feeds: list[dict], since: datetime, fetch_log: list | None = None)
                 text=_strip_html(e.get("summary", "")),
             ))
         log.info("RSS %-25s -> %d items", feed["name"], len(parsed.entries))
-        _record(fetch_log, entry, status=f"HTTP {resp.status_code}", items=len(out) - before)
+        _record(fetch_log, entry, notify, status=f"HTTP {resp.status_code}", items=len(out) - before)
     return out
 
 
-def _record(fetch_log: list | None, entry: dict, **kw) -> None:
+def _starting(notify: Notify | None, entry: dict) -> None:
+    if notify:
+        notify(entry)
+
+
+def _record(fetch_log: list | None, entry: dict, notify: Notify | None = None, **kw) -> None:
+    row = {**entry, **kw, "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     if fetch_log is not None:
-        fetch_log.append({**entry, **kw, "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        fetch_log.append(row)
+    if notify:
+        notify(row)
 
 
 def _strip_html(s: str) -> str:
@@ -131,19 +161,21 @@ def gdelt_requests(cfg: dict) -> list[tuple[str, str]]:
     return reqs
 
 
-def fetch_gdelt(cfg: dict, fetch_log: list | None = None) -> list[Article]:
+def fetch_gdelt(cfg: dict, fetch_log: list | None = None, notify: Notify | None = None) -> list[Article]:
     """Query GDELT DOC 2.0 in batches of place names."""
     out: list[Article] = []
-    for i, (label, url) in enumerate(gdelt_requests(cfg)):
+    reqs = gdelt_requests(cfg)
+    for i, (label, url) in enumerate(reqs):
         entry = {"type": "GDELT", "name": label, "url": url}
+        _starting(notify, entry)
         try:
             r = requests.get(url, headers=UA, timeout=30)
             r.raise_for_status()
             arts = r.json().get("articles", []) if r.text.strip() else []
-            _record(fetch_log, entry, status=f"HTTP {r.status_code}", items=len(arts))
+            _record(fetch_log, entry, notify, status=f"HTTP {r.status_code}", items=len(arts))
         except Exception as e:
             log.warning("GDELT %s failed: %s", label, e)
-            _record(fetch_log, entry, status=f"error: {e}"[:120], items=0)
+            _record(fetch_log, entry, notify, status=f"error: {e}"[:120], items=0)
             arts = []
         for a in arts:
             published = datetime.strptime(a["seendate"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
@@ -152,7 +184,8 @@ def fetch_gdelt(cfg: dict, fetch_log: list | None = None) -> list[Article]:
             out.append(Article(title=a.get("title", ""), url=a["url"], published=published,
                                source=f"GDELT/{a.get('domain', '')}", query_qualified=True))
         log.info("GDELT batch %d -> %d items", i + 1, len(arts))
-        time.sleep(5)  # GDELT asks for max 1 request / 5 s
+        if i < len(reqs) - 1:
+            time.sleep(GDELT_PAUSE_S)  # GDELT asks for max 1 request / 5 s
     return out
 
 
@@ -203,11 +236,13 @@ def parse_ukmto(rows: list[dict], cfg: dict, since: datetime) -> list[Article]:
     return out
 
 
-def fetch_ukmto(cfg: dict, since: datetime, fetch_log: list | None = None) -> list[Article]:
+def fetch_ukmto(cfg: dict, since: datetime, fetch_log: list | None = None,
+                notify: Notify | None = None) -> list[Article]:
     """UKMTO incidents from the JSON API behind ukmto.org. Cloudflare blocks most data-centre IPs,
     so this usually works only from an office/home network; failures are logged, not fatal."""
     url = cfg["sources"]["ukmto"]["url"]
     entry = {"type": "Official", "name": "UKMTO incidents", "url": url}
+    _starting(notify, entry)
     try:
         r = requests.get(url, headers=BROWSER_UA, timeout=30)
         r.raise_for_status()
@@ -215,10 +250,10 @@ def fetch_ukmto(cfg: dict, since: datetime, fetch_log: list | None = None) -> li
     except Exception as e:
         status = f"HTTP {e.response.status_code}" if getattr(e, "response", None) is not None else f"error: {e}"
         log.warning("UKMTO failed: %s", status)
-        _record(fetch_log, entry, status=status[:120], items=0)
+        _record(fetch_log, entry, notify, status=status[:120], items=0)
         return []
     arts = parse_ukmto(rows if isinstance(rows, list) else [], cfg, since)
-    _record(fetch_log, entry, status=f"HTTP {r.status_code}", items=len(arts))
+    _record(fetch_log, entry, notify, status=f"HTTP {r.status_code}", items=len(arts))
     log.info("UKMTO -> %d incidents in window (%d total)", len(arts), len(rows))
     return arts
 
@@ -250,17 +285,35 @@ def load_sample(path: str | Path) -> list[Article]:
                     published=now - timedelta(hours=r["hours_ago"])) for r in rows]
 
 
-def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None) -> list[Article]:
+def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None,
+            progress: Callable | None = None) -> list[Article]:
+    """progress(stage="collect", done, total, detail) is called before and after every request."""
+    feeds = [] if demo else rss_feeds(cfg)
+    ukmto = not demo and cfg["sources"].get("ukmto", {}).get("enabled", False)
+    gdelt = not demo and cfg["sources"]["gdelt"]["enabled"]
+    total = 1 if demo else len(feeds) + ukmto + (len(gdelt_requests(cfg)) if gdelt else 0)
+    done = 0
+
+    def notify(row: dict) -> None:
+        nonlocal done
+        if "status" in row:
+            done += 1
+            detail = f"{row['name']}: {row['status']}, {row['items']} items"
+        else:
+            detail = f"Fetching {row['name']}" + (" (GDELT allows 1 query every 5 s)" if row["type"] == "GDELT" else "")
+        if progress:
+            progress("collect", done, total, detail)
+
     if demo:
         path = Path(cfg["_root"]) / "sample_data" / "articles.json"
         arts = load_sample(path)
         _record(fetch_log, {"type": "Sample", "name": "Demo articles (offline)",
-                            "url": str(path.relative_to(cfg["_root"]))}, status="local file", items=len(arts))
+                            "url": str(path.relative_to(cfg["_root"]))}, notify, status="local file", items=len(arts))
         return arts
     since = datetime.now(timezone.utc) - timedelta(hours=cfg["pipeline"]["lookback_hours"])
-    articles = fetch_rss(rss_feeds(cfg), since, fetch_log)
-    if cfg["sources"].get("ukmto", {}).get("enabled"):
-        articles += fetch_ukmto(cfg, since, fetch_log)
-    if cfg["sources"]["gdelt"]["enabled"]:
-        articles += fetch_gdelt(cfg, fetch_log)
+    articles = fetch_rss(feeds, since, fetch_log, notify)
+    if ukmto:
+        articles += fetch_ukmto(cfg, since, fetch_log, notify)
+    if gdelt:
+        articles += fetch_gdelt(cfg, fetch_log, notify)
     return articles

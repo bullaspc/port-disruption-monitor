@@ -13,7 +13,7 @@ from port_monitor.pipeline import run
 
 @pytest.fixture
 def cfg(tmp_path):
-    c = load_config()
+    c = load_config(use_overrides=False)   # ignore Sources admin settings saved on this machine
     c["storage"]["sqlite_path"] = str(tmp_path / "test.db")
     return c
 
@@ -311,3 +311,95 @@ def test_weather_digest_and_teams_once_per_day(cfg, monkeypatch):
     assert "Weather warning at Jebel Ali" in stats["summary"]
 
     assert run(cfg, demo=True, use_llm=False)["weather_alerts"] == 0          # same day, same level: no repeat
+
+
+# ---------------------------------------------------------------- sources admin + progress
+def test_disabled_sources_are_skipped(cfg):
+    from port_monitor.ingest import rss_feeds
+    gn = cfg["sources"]["google_news"]
+    cfg["sources"]["rss"][0]["enabled"] = False
+    gn["sites"][0]["enabled"] = False
+    first = next(iter(gn["queries"]))
+    gn["queries"][first] = {"query": gn["queries"][first], "enabled": False}
+    names = [f["name"] for f in rss_feeds(cfg)]
+    assert cfg["sources"]["rss"][0]["name"] not in names
+    assert not any(n.startswith(gn["sites"][0]["name"] + " - ") for n in names)
+    assert not any(f" - {first} (" in n for n in names)
+    sites, queries = len(gn["sites"]), len(gn["queries"])  # one site off, plus the open-web run = sites
+    assert len(names) == (len(cfg["sources"]["rss"]) - 1) + sites * (queries - 1) + len(gn["open_web_queries"])
+
+
+def test_admin_sources_saved_merged_and_reset(tmp_path):
+    import yaml
+    from port_monitor.config import ROOT, reset_sources, save_sources
+    raw = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    raw["storage"]["sqlite_path"] = str(tmp_path / "x.db")      # absolute: overrides file lands in tmp_path
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    base = load_config(path)
+    assert "_sources_saved_at" not in base
+
+    save_sources(base, {"gdelt": {"enabled": False}, "rss": [{"name": "Mine", "url": "https://x/feed"}],
+                        "google_news": {"queries": {"Only": "port strike"}}})
+    c = load_config(path)
+    src = c["sources"]
+    assert src["gdelt"]["enabled"] is False and src["gdelt"]["themes"] == raw["sources"]["gdelt"]["themes"]
+    assert src["rss"] == [{"name": "Mine", "url": "https://x/feed"}]
+    assert src["google_news"]["queries"] == {"Only": "port strike"}          # replaced, not merged
+    assert src["google_news"]["sites"] == raw["sources"]["google_news"]["sites"]
+    assert c["_sources_saved_at"]
+    assert load_config(path, use_overrides=False)["sources"] == raw["sources"]
+
+    reset_sources(c)
+    assert load_config(path)["sources"] == raw["sources"]
+
+
+def test_corrupt_admin_file_is_ignored(cfg):
+    from port_monitor.config import load_saved_sources, sources_path
+    sources_path(cfg).write_text("{not json", encoding="utf-8")
+    assert load_saved_sources(cfg) is None
+
+
+def test_classify_all_progress_keeps_order():
+    from port_monitor.classify import classify_all
+    arts = [art(f"t{i}") for i in range(5)]
+    calls = []
+    clf = lambda a: None if a.title == "t2" else {"t": a.title}  # noqa: E731
+    out = classify_all(arts, clf, progress=lambda d, t, title: calls.append((d, t)))
+    assert [r["t"] for _, r in out] == ["t0", "t1", "t3", "t4"]
+    assert calls == [(i, 5) for i in range(1, 6)]
+
+
+def test_demo_run_reports_progress_by_stage(cfg, monkeypatch):
+    from port_monitor.pipeline import STAGES
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    calls = []
+    stats = run(cfg, demo=True, use_llm=False, send_alerts=False, progress=lambda *a: calls.append(a))
+    order = list(dict.fromkeys(c[0] for c in calls))
+    assert order == list(STAGES)
+    last = {c[0]: c for c in calls}
+    assert all(last[s][1] == last[s][2] for s in STAGES)          # every stage ends complete
+    assert last["classify"][2] == stats["new"] == 10
+    assert stats["sources"] == 1 and stats["sources_failed"] == 0
+
+
+def test_live_collect_counts_every_request(cfg, monkeypatch):
+    import requests
+    from port_monitor import ingest
+    resp = requests.Response(); resp.status_code = 403
+    monkeypatch.setattr(ingest.requests, "get", lambda *a, **k: resp)
+    monkeypatch.setattr(ingest, "GDELT_PAUSE_S", 0)
+    calls, log = [], []
+    assert ingest.collect(cfg, fetch_log=log, progress=lambda *a: calls.append(a)) == []
+    total = len(ingest.rss_feeds(cfg)) + 1 + len(ingest.gdelt_requests(cfg))
+    assert len(log) == total
+    assert calls[-1][1:3] == (total, total)
+    assert sum(1 for c in calls if c[3].startswith("Fetching")) == total   # one "before" per request
+
+
+def test_admin_page_renders():
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file("../views/admin.py", default_timeout=30).run()
+    assert not at.exception
+    assert [t.label for t in at.toggle] == ["GDELT", "UKMTO incidents", "Google News searches",
+                                            "Also search the open web"]

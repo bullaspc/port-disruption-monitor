@@ -42,6 +42,7 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 
 1. `python run.py --demo --reset` → show the run summary: 12 collected → 10 candidates → 9 distinct events.
 2. `streamlit run app.py` → map, KPIs, events table, **exposed vessel calls** (the money slide).
+   **Run pipeline now** shows each stage live: sources fetched (n/N), pre-filter, classification (n/N), digest.
 3. Open the "audit trail" expander → the two Jebel Ali stories share one `cluster_id`, so you get one alert, not two.
 4. Open `output/digest_YYYYMMDD.html` → the daily email/Teams digest.
 5. Click **Run pipeline now** again → 0 new items, because already-seen articles are never re-classified (cost control).
@@ -56,7 +57,9 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 | Email | Dashboard → "📧 Email this digest". Add `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` (+ optional `EMAIL_FROM`, `EMAIL_TO`) to `.env` or the Streamlit Cloud secrets. |
 | Alerts | Teams channel → Workflows → *Post to a channel when a webhook request is received* → put the URL in `TEAMS_WEBHOOK_URL`. |
 | Weather & cyclones | Live, no API key. Port dots on the map show current wind (kn), gusts, waves, visibility from [Open-Meteo](https://open-meteo.com), coloured ok / watch / warning by `config.yaml → weather.thresholds`. Active tropical cyclones worldwide come from [GDACS](https://www.gdacs.org) with their track and forecast cone; storms within `weather.cyclones.alert_radius_km` of a port get a red banner, a section in the daily digest (ports in range + vessel calls due there) and a Teams card. Teams is re-alerted for the same storm only when its GDACS level changes or it comes within `close_radius_km`. Ports on weather watch/warning are listed in the digest (with the limit breached and calls due in `weather.alerts.exposure_hours`); ports at `teams_min_risk` (default warning) get one combined Teams card, at most once per port and level per day. Refreshed every `weather.refresh_minutes`; toggles in the sidebar. |
-| Sources | Direct RSS feeds in `config.yaml → sources.rss`; outlets without RSS (Reuters, Lloyd's List, TradeWinds, JOC) via `sources.google_news.sites` × `queries` (plus an open-web run of each query, and open-web-only `open_web_queries` for official UKMTO/JMIC/MARAD advisories); official UKMTO incidents straight from its JSON API (`sources.ukmto`, often blocked by Cloudflare on cloud hosts); GDELT batches port names + aliases filtered by GKG `themes`. The dashboard's "Sources searched" panel shows each feed's status. |
+| Sources admin | Dashboard → **Sources admin** page: switch GDELT, UKMTO and Google News on/off, tick feeds, outlets and queries on/off, add or edit them, and **Test enabled feeds** before saving. Saved to `output/sources_admin.json` and applied over `config.yaml` by both the dashboard and `python run.py`; **Reset to config.yaml** deletes it. On Streamlit Community Cloud that file does not survive a restart: use **Download YAML** and paste it into `config.yaml`. Set `ADMIN_PASSWORD` (in `.env` or the app secrets) to password-protect the page. |
+| Map | Always opens on `config.yaml → map` (latitude, longitude, zoom), which frames every monitored port and chokepoint. |
+| Sources | Direct RSS feeds in `config.yaml → sources.rss`; outlets without RSS (Reuters, Lloyd's List, TradeWinds, JOC) via `sources.google_news.sites` × `queries` (plus an open-web run of each query, and open-web-only `open_web_queries` for official UKMTO/JMIC/MARAD advisories); official UKMTO incidents straight from its JSON API (`sources.ukmto`, often blocked by Cloudflare on cloud hosts); GDELT batches port names + aliases filtered by GKG `themes`. Any feed, outlet or query can be switched off with `enabled: false`. The dashboard's "Sources searched" panel shows each feed's status. |
 
 ## Scheduling
 
@@ -76,7 +79,10 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 
 ```
 run.py                 CLI
-app.py                 Streamlit dashboard
+app.py                 Streamlit entry point (page navigation)
+views/
+  dashboard.py         dashboard page
+  admin.py             Sources admin page
 config.yaml            ports, chokepoints, keywords, sources, thresholds
 port_monitor/
   ingest.py            RSS, GDELT, sample loader, optional full-text

@@ -6,6 +6,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from . import ingest
 from .classify import classify_all, get_classifier
@@ -19,24 +20,39 @@ from .store import Store, write_bigquery
 log = logging.getLogger(__name__)
 
 
+# progress(stage, done, total, detail): stages run in this order. Each stage ends with done == total
+# and a one-line summary as detail. total == 0 means the stage had nothing to do.
+STAGES = ("collect", "filter", "classify", "report")
+Progress = Callable[[str, int, int, str], None]
+
+
 def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str | None = None,
-        send_alerts: bool = True) -> dict:
+        send_alerts: bool = True, progress: Progress | None = None) -> dict:
+    progress = progress or (lambda *a: None)
     store = Store(cfg["storage"]["sqlite_path"])
     ports = port_lookup(cfg)
 
     fetch_log: list[dict] = []
-    raw = ingest.collect(cfg, demo=demo, fetch_log=fetch_log)
+    raw = ingest.collect(cfg, demo=demo, fetch_log=fetch_log, progress=progress)
     out_dir = Path(cfg["storage"]["sqlite_path"]).parent
     (out_dir / "last_fetch.json").write_text(json.dumps(fetch_log, indent=2), encoding="utf-8")
+    failed = sum(1 for f in fetch_log if not str(f["status"]).startswith(("HTTP 2", "local")))
+    progress("collect", len(fetch_log), len(fetch_log),
+             f"{len(raw)} articles from {len(fetch_log)} source(s)" + (f", {failed} failed" if failed else ""))
+
+    progress("filter", 0, 1, "Matching ports, chokepoints and disruption keywords")
     candidates = prefilter(raw, cfg)
     fresh = drop_seen(candidates, store.seen_uids())
     log.info("collected=%d  candidates=%d  new=%d", len(raw), len(candidates), len(fresh))
+    progress("filter", 1, 1, f"{len(candidates)} mention a monitored port/chokepoint, {len(fresh)} not seen before")
 
     if cfg["pipeline"]["fetch_fulltext"] and not demo:
         ingest.enrich_fulltext(fresh)
 
     classifier = get_classifier(cfg, use_llm)
-    results = classify_all(fresh, classifier, cfg["llm"]["max_workers"])
+    progress("classify", 0, len(fresh), f"Classifying {len(fresh)} article(s) with {classifier.name}")
+    results = classify_all(fresh, classifier, cfg["llm"]["max_workers"],
+                           progress=lambda d, t, title: progress("classify", d, t, title))
 
     recent = store.recent_relevant(cfg["pipeline"]["dedupe_window_hours"])
     new_events = []
@@ -60,19 +76,33 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
             recent.append(ev)
             new_events.append(ev)
 
+    distinct = len({e["cluster_id"] for e in new_events})
+    progress("classify", len(fresh), len(fresh),
+             f"{len(new_events)} relevant ({distinct} distinct event(s)) out of {len(results)} classified"
+             if fresh else "Nothing new to classify")
+
     if cfg["storage"]["bigquery"]["enabled"] and new_events:
         write_bigquery(new_events, cfg["storage"]["bigquery"]["table"])
 
     # ---- impact + digest
+    webhook = os.getenv(cfg["alerts"]["teams_webhook_env"], "")
+    steps = ["Vessel exposure", "Tropical cyclones (GDACS)", "Port weather (Open-Meteo)",
+             "Executive summary", "HTML digest"] + (["Teams alerts"] if send_alerts and webhook else [])
+    step = lambda i: progress("report", i, len(steps), steps[i])  # noqa: E731
+    step(0)
     events_df = store.events_df(days=7)
     schedule_path = schedule_path or str(Path(cfg["_root"]) / cfg["pipeline"]["schedule_path"])
     schedule = load_schedule(schedule_path)
     impacted = find_impacted(events_df, schedule, cfg["pipeline"]["impact_horizon_days"])
     out_dir = str(out_dir)
     horizon = cfg["pipeline"]["impact_horizon_days"]
+    step(1)
     cyclones, cyclone_calls, cyclone_note = _cyclones(cfg, schedule, horizon, demo)
+    step(2)
     weather, weather_calls, weather_note = _port_weather(cfg, schedule, demo)
+    step(3)
     summary = executive_summary(events_df, impacted, cfg["llm"]["model"], cyclones, weather)
+    step(4)
     digest = build_digest(events_df, impacted, summary, out_dir, cyclones, cyclone_calls, cyclone_note,
                           weather, weather_calls, weather_note)
     if not impacted.empty:
@@ -84,8 +114,8 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     alerts = [e for e in new_events if e["cluster_id"] == e["uid"]
               and e["severity"] >= cfg["alerts"]["severity_threshold"]
               and e["confidence"] >= min_conf]
-    webhook = os.getenv(cfg["alerts"]["teams_webhook_env"], "")
     if send_alerts and webhook:
+        step(5)
         sent = []
         for e in alerts:
             exp = impacted[impacted["event_uid"] == e["uid"]] if not impacted.empty else impacted
@@ -98,10 +128,12 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
         weather_alerted = _alert_weather(cfg, weather, weather_calls, store, webhook)
     else:
         cyclone_alerts = weather_alerted = 0
+    progress("report", len(steps), len(steps), f"{len(impacted)} exposed vessel call(s), digest written")
 
-    stats = {"collected": len(raw), "candidates": len(candidates), "classified": len(results),
+    stats = {"collected": len(raw), "sources": len(fetch_log), "sources_failed": failed,
+             "candidates": len(candidates), "new": len(fresh), "classified": len(results),
              "relevant_new": len(new_events),
-             "distinct_new": len({e["cluster_id"] for e in new_events}),
+             "distinct_new": distinct,
              "alerts": len(alerts), "impacted_calls": len(impacted),
              "cyclones_near_ports": 0 if cyclones is None else len(cyclones), "cyclone_alerts": cyclone_alerts,
              "weather_alert_ports": 0 if weather is None else len(weather), "weather_alerts": weather_alerted,
