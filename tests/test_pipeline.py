@@ -391,10 +391,53 @@ def test_live_collect_counts_every_request(cfg, monkeypatch):
     monkeypatch.setattr(ingest, "GDELT_PAUSE_S", 0)
     calls, log = [], []
     assert ingest.collect(cfg, fetch_log=log, progress=lambda *a: calls.append(a)) == []
-    total = len(ingest.rss_feeds(cfg)) + 1 + len(ingest.gdelt_requests(cfg))
+    # GDELT files all fail -> DOC API fallback runs too
+    total = len(ingest.rss_feeds(cfg)) + 1 + len(ingest.gdelt_file_urls(cfg)) + len(ingest.gdelt_requests(cfg))
     assert len(log) == total
     assert calls[-1][1:3] == (total, total)
     assert sum(1 for c in calls if c[3].startswith("Fetching")) == total   # one "before" per request
+
+
+def _gkg_zip(rows: list[list[str]]) -> bytes:
+    import io, zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.gkg.csv", "\n".join("\t".join(r) for r in rows))
+    return buf.getvalue()
+
+
+def _gkg_row(title: str, url: str, themes: str, loc: str = "") -> list[str]:
+    r = [""] * 27
+    r[1], r[3], r[4], r[7], r[10] = "20261214090000", "example.com", url, themes, loc
+    r[26] = f"<PAGE_TITLE>{title}</PAGE_TITLE>"
+    return r
+
+
+def test_gdelt_files_preferred_over_api(cfg, monkeypatch, tmp_path):
+    import requests
+    from port_monitor import ingest
+    cfg["storage"]["sqlite_path"] = str(tmp_path / "db.sqlite")
+    rows = [_gkg_row("Drone attack on tanker near Fujairah", "https://a/1", "MARITIME_INCIDENT;TERROR"),
+            _gkg_row("Port strike halts cargo", "https://a/2", "STRIKE", "4#Jebel Ali, Dubai, AE#AE#AE03##25#55#x#1"),
+            _gkg_row("Fujairah tanker attack", "https://a/3", "ECON_STOCKMARKET"),      # no listed theme
+            _gkg_row("Football in Dubai", "https://a/4", "STRIKE")]                     # no place
+    resp = requests.Response(); resp.status_code = 200; resp._content = _gkg_zip(rows)
+    urls = []
+    monkeypatch.setattr(ingest.requests, "get", lambda u, **k: urls.append(u) or resp)
+    arts = ingest.fetch_gdelt_preferred(cfg)
+    assert sorted(a.url for a in arts) == ["https://a/1", "https://a/2"]       # deduped across files
+    assert all("data.gdeltproject.org" in u for u in urls)                    # API never called
+    n = len(urls)
+    ingest.fetch_gdelt_preferred(cfg)
+    assert len(urls) == n                                                     # second run from cache
+
+
+def test_gdelt_file_urls_cover_lookback(cfg):
+    from datetime import datetime, timezone
+    from port_monitor.ingest import gdelt_file_urls
+    urls = gdelt_file_urls(cfg, now=datetime(2026, 12, 14, 9, 7, tzinfo=timezone.utc))
+    assert len(urls) == cfg["pipeline"]["lookback_hours"] * 4
+    assert urls[0][0] == "20261214084500" and urls[0][1].startswith("https://")
 
 
 def test_admin_page_renders():

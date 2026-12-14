@@ -1,9 +1,14 @@
-"""News ingestion: RSS feeds, GDELT DOC API, and offline sample data."""
+"""News ingestion: RSS feeds, GDELT (raw GKG files, DOC API fallback), and offline sample data."""
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
+import re
 import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -17,6 +22,8 @@ UA = {"User-Agent": "port-disruption-monitor/0.1"}
 GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
 GNEWS_URL = "https://news.google.com/rss/search"
 GDELT_PAUSE_S = 5
+GDELT_FILES_URL = "https://data.gdeltproject.org/gdeltv2/{ts}.gkg.csv.zip"   # GKG 2.1, every 15 min
+GDELT_FILE_LAG_MIN = 15   # newest file can take a few minutes to appear
 # notify(row) is called before each request (row has no "status") and after it (with status + items)
 Notify = Callable[[dict], None]
 
@@ -189,6 +196,112 @@ def fetch_gdelt(cfg: dict, fetch_log: list | None = None, notify: Notify | None 
     return out
 
 
+def gdelt_mode(cfg: dict) -> str:
+    """'files' (default): raw GKG 15-minute files, falling back to the DOC API if they fail; 'api': API only."""
+    return cfg["sources"]["gdelt"].get("mode", "files")
+
+
+def gdelt_file_urls(cfg: dict, now: datetime | None = None) -> list[tuple[str, str]]:
+    """(timestamp, URL) of every GKG file in the lookback window, newest first."""
+    now = _utc(now or datetime.now(timezone.utc)) - timedelta(minutes=GDELT_FILE_LAG_MIN)
+    t = now.replace(minute=now.minute - now.minute % 15, second=0, microsecond=0)
+    n = int(cfg["pipeline"]["lookback_hours"] * 4)
+    out = []
+    for k in range(n):
+        ts = (t - timedelta(minutes=15 * k)).strftime("%Y%m%d%H%M%S")
+        out.append((ts, GDELT_FILES_URL.format(ts=ts)))
+    return out
+
+
+def _gkg_matcher(cfg: dict) -> Callable[[list[str]], dict | None]:
+    """Same intent as the API query: a place name + shipping context + one of the GKG themes."""
+    g = cfg["sources"]["gdelt"]
+    themes = set(g.get("themes", []))
+    places = [t.lower() for t in _gdelt_terms(cfg["ports"], cfg["chokepoints"])]
+    place_re = re.compile(r"\b(" + "|".join(re.escape(p) for p in places) + r")\b")
+    ctx_re = re.compile(r"\b(" + "|".join(re.escape(c.lower()) for c in g.get(
+        "context_terms", ["port", "shipping", "vessel"])) + r")", re.I)
+
+    def match(row: list[str]) -> dict | None:
+        if len(row) < 27:
+            return None
+        row_themes = set(filter(None, row[7].split(";")))
+        if themes and not themes & row_themes:
+            return None
+        m = re.search(r"<PAGE_TITLE>(.*?)</PAGE_TITLE>", row[26])
+        title = (m.group(1) if m else "").strip()
+        url = row[4]
+        locs = " ".join(loc.split("#")[1] for loc in row[10].split(";") if loc.count("#") > 1).lower()
+        if not place_re.search(f"{title.lower()} {locs}"):
+            return None
+        if not (ctx_re.search(f"{title} {url}") or "MARITIME_INCIDENT" in row_themes):
+            return None
+        return {"title": title, "url": url, "date": row[1], "domain": row[3]}
+    return match
+
+
+def _gkg_file(url: str, match: Callable, cache: Path | None) -> tuple[list[dict], str]:
+    """Matched rows of one GKG file; only the matches are cached, so a re-run skips the download."""
+    cached = cache / (url.rsplit("/", 1)[1] + ".json") if cache else None
+    if cached and cached.exists():
+        return json.loads(cached.read_text()), "cached"
+    r = requests.get(url, headers=UA, timeout=60)
+    if r.status_code == 404:
+        return [], "HTTP 404 (not published)"
+    r.raise_for_status()
+    csv.field_size_limit(10 ** 9)
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        with z.open(z.namelist()[0]) as f:
+            text = io.TextIOWrapper(f, encoding="utf-8", errors="replace")
+            hits = [h for row in csv.reader(text, delimiter="\t", quoting=csv.QUOTE_NONE) if (h := match(row))]
+    if cached:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_text(json.dumps(hits))
+    return hits, f"HTTP {r.status_code}"
+
+
+def fetch_gdelt_files(cfg: dict, fetch_log: list | None = None,
+                      notify: Notify | None = None) -> tuple[list[Article], int]:
+    """GKG files for the lookback window. Returns (articles, number of files that failed)."""
+    match = _gkg_matcher(cfg)
+    cache = Path(cfg["storage"]["sqlite_path"]).parent / "gdelt_cache"
+    if not cache.is_absolute() and cfg.get("_root"):
+        cache = Path(cfg["_root"]) / cache
+    files = gdelt_file_urls(cfg)
+    keep = {u.rsplit("/", 1)[1] + ".json" for _, u in files}
+    for old in cache.glob("*.json") if cache.exists() else []:
+        if old.name not in keep:
+            old.unlink(missing_ok=True)
+
+    def one(item: tuple[str, str]) -> tuple[list[dict], int]:
+        ts, url = item
+        entry = {"type": "GDELT", "name": f"GDELT file {ts}", "url": url}
+        _starting(notify, entry)
+        try:
+            hits, status = _gkg_file(url, match, cache)
+            _record(fetch_log, entry, notify, status=status, items=len(hits))
+            return hits, 0
+        except Exception as e:
+            log.warning("GDELT file %s failed: %s", ts, e)
+            _record(fetch_log, entry, notify, status=f"error: {e}"[:120], items=0)
+            return [], 1
+
+    with ThreadPoolExecutor(max_workers=cfg["sources"]["gdelt"].get("file_workers", 4)) as ex:
+        results = list(ex.map(one, files))
+    out, seen = [], set()
+    for hits, _ in results:
+        for h in hits:
+            if h["url"] in seen:
+                continue
+            seen.add(h["url"])
+            published = datetime.strptime(h["date"], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+            out.append(Article(title=h["title"], url=h["url"], published=published,
+                               source=f"GDELT/{h['domain']}", query_qualified=True))
+    failed = sum(f for _, f in results)
+    log.info("GDELT files: %d files, %d failed, %d items", len(files), failed, len(out))
+    return out, failed
+
+
 # ---------------------------------------------------------------- UKMTO (official)
 BROWSER_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                             "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
@@ -291,16 +404,21 @@ def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None,
     feeds = [] if demo else rss_feeds(cfg)
     ukmto = not demo and cfg["sources"].get("ukmto", {}).get("enabled", False)
     gdelt = not demo and cfg["sources"]["gdelt"]["enabled"]
-    total = 1 if demo else len(feeds) + ukmto + (len(gdelt_requests(cfg)) if gdelt else 0)
+    gdelt_n = 0
+    if gdelt:
+        gdelt_n = len(gdelt_file_urls(cfg)) if gdelt_mode(cfg) == "files" else len(gdelt_requests(cfg))
+    total = 1 if demo else len(feeds) + ukmto + gdelt_n
     done = 0
 
     def notify(row: dict) -> None:
-        nonlocal done
+        nonlocal done, total
         if "status" in row:
             done += 1
+            total = max(total, done)  # the GDELT API fallback adds requests
             detail = f"{row['name']}: {row['status']}, {row['items']} items"
         else:
-            detail = f"Fetching {row['name']}" + (" (GDELT allows 1 query every 5 s)" if row["type"] == "GDELT" else "")
+            slow = row["type"] == "GDELT" and "api.gdeltproject.org" in row["url"]
+            detail = f"Fetching {row['name']}" + (" (GDELT allows 1 query every 5 s)" if slow else "")
         if progress:
             progress("collect", done, total, detail)
 
@@ -315,5 +433,19 @@ def collect(cfg: dict, demo: bool = False, fetch_log: list | None = None,
     if ukmto:
         articles += fetch_ukmto(cfg, since, fetch_log, notify)
     if gdelt:
-        articles += fetch_gdelt(cfg, fetch_log, notify)
+        articles += fetch_gdelt_preferred(cfg, fetch_log, notify)
     return articles
+
+
+def fetch_gdelt_preferred(cfg: dict, fetch_log: list | None = None,
+                          notify: Notify | None = None) -> list[Article]:
+    """Raw GKG files first; the DOC API only if more than half the files could not be fetched."""
+    if gdelt_mode(cfg) != "files":
+        return fetch_gdelt(cfg, fetch_log, notify)
+    arts, failed = fetch_gdelt_files(cfg, fetch_log, notify)
+    n = len(gdelt_file_urls(cfg))
+    if failed * 2 > n and cfg["sources"]["gdelt"].get("api_fallback", True):
+        log.warning("GDELT files: %d of %d failed, falling back to the DOC API", failed, n)
+        seen = {a.url for a in arts}
+        arts += [a for a in fetch_gdelt(cfg, fetch_log, notify) if a.url not in seen]
+    return arts

@@ -49,8 +49,14 @@ alerts:
 sources:
   gdelt:
     enabled: true
-    terms_per_query: 8              # GDELT limits query length; place names + aliases are batched
-    maxrecords: 250                 # API maximum per query
+    # files (default): raw GKG 2.1 files from data.gdeltproject.org, one per 15 min of the lookback
+    # (~3 MB each; matches cached in output/gdelt_cache). Falls back to the DOC API when more than
+    # half the files fail. api: DOC API only (batched queries, 1 every 5 s).
+    mode: files
+    api_fallback: true
+    file_workers: 4                 # parallel file downloads
+    terms_per_query: 8              # API mode: GDELT limits query length; place names + aliases are batched
+    maxrecords: 250                 # API mode: maximum per query
     context_terms: [port, shipping, vessel, tanker, cargo, terminal]
     # GKG themes (matched on full text). At least one must apply. Empty list = no theme filter.
     themes: [MARITIME_INCIDENT, BLOCKADE, STRIKE, TERROR, NATURAL_DISASTER, CYBER_ATTACK]

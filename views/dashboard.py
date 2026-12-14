@@ -11,7 +11,7 @@ from port_monitor.config import chokepoint_lookup, load_config, port_lookup
 from port_monitor.impact import exposed_vessels, find_impacted, load_schedule
 import json
 
-from port_monitor.ingest import gdelt_requests, rss_feeds
+from port_monitor.ingest import gdelt_file_urls, gdelt_mode, gdelt_requests, rss_feeds
 from port_monitor.pipeline import STAGES, _cyclones, _port_weather, run
 from port_monitor.report import build_digest, executive_summary, send_email, smtp_configured
 from port_monitor.store import Store
@@ -104,8 +104,14 @@ def show_sources():
         if cfg["sources"].get("ukmto", {}).get("enabled"):
             configured.append({"type": "Official", "name": "UKMTO incidents", "url": cfg["sources"]["ukmto"]["url"]})
         if cfg["sources"]["gdelt"]["enabled"]:
-            configured += [{"type": "GDELT", "name": label, "url": url} for label, url in
-                           gdelt_requests(cfg)]
+            files = gdelt_mode(cfg) == "files"
+            if files:
+                urls = gdelt_file_urls(cfg)
+                configured.append({"type": "GDELT", "name": f"GDELT GKG files ({len(urls)} x 15 min)",
+                                   "url": urls[0][1]})
+            if not files or cfg["sources"]["gdelt"].get("api_fallback", True):
+                configured += [{"type": "GDELT", "name": label + (" (API fallback)" if files else ""), "url": url}
+                               for label, url in gdelt_requests(cfg)]
         st.dataframe(pd.DataFrame(configured), column_config={"url": st.column_config.LinkColumn("url")},
                      hide_index=True, width="stretch")
         st.page_link("views/admin.py", label="Switch sources on/off or add feeds in Sources admin", icon="⚙️")

@@ -13,7 +13,7 @@ import streamlit as st
 import yaml
 
 from port_monitor.config import apply_sources_overlay, load_config, reset_sources, save_sources, sources_path
-from port_monitor.ingest import fetch_rss, gdelt_requests, rss_feeds
+from port_monitor.ingest import fetch_rss, gdelt_file_urls, gdelt_mode, gdelt_requests, rss_feeds
 
 EDITORS = ("ed_rss", "ed_sites", "ed_queries")  # data_editor keys, cleared after save/reset
 SCOPES = {"outlets + open web": "queries", "open web only": "open_web_queries"}
@@ -50,7 +50,7 @@ st.caption(
 st.subheader("Source groups")
 c = st.columns(4)
 gdelt_on = c[0].toggle("GDELT", value=src["gdelt"].get("enabled", False),
-                       help="GDELT DOC API: titles only, batched place-name queries, 1 query every 5 s.")
+                       help="Raw GKG 15-minute files first (titles + themes + locations); the DOC API (1 query every 5 s) is the fallback. Set sources.gdelt.mode in config.yaml.")
 ukmto_on = c[1].toggle("UKMTO incidents", value=src.get("ukmto", {}).get("enabled", False),
                        help="Official UKMTO JSON API. Cloudflare blocks most cloud hosts (HTTP 403).")
 gn_on = c[2].toggle("Google News searches", value=gn.get("enabled", False),
@@ -164,7 +164,10 @@ n_gn = sum(1 for f in feeds if f.get("google_news"))
 m = st.columns(4)
 m[0].metric("RSS feeds", len(feeds) - n_gn)
 m[1].metric("Google News feeds", n_gn)
-m[2].metric("GDELT queries", len(gdelt_requests(candidate)) if gdelt_on else 0)
+if gdelt_mode(candidate) == "files":
+    m[2].metric("GDELT files", len(gdelt_file_urls(candidate)) if gdelt_on else 0, help="DOC API as fallback")
+else:
+    m[2].metric("GDELT queries", len(gdelt_requests(candidate)) if gdelt_on else 0)
 m[3].metric("UKMTO", "on" if ukmto_on else "off")
 if not feeds and not gdelt_on and not ukmto_on:
     st.warning("Every source is off: a live search will find nothing.")
