@@ -459,3 +459,21 @@ def test_gdelt_files_notify_only_on_calling_thread(cfg, monkeypatch, tmp_path):
     main, threads = threading.current_thread(), set()
     ingest.fetch_gdelt_files(cfg, notify=lambda row: threads.add(threading.current_thread()))
     assert threads == {main}
+
+
+@pytest.mark.parametrize("title,text,expected", [
+    ("US strikes Houthi targets near Hodeidah port", "", "security"),
+    ("Air strike hits Hodeidah port, shipping halted", "", "security"),
+    ("Israeli strike on Port of Aden", "", "security"),
+    ("Tanker struck by projectile off Fujairah", "", "security"),
+    ("Tanker attack, Fujairah anchorage closed", "", "security"),
+    ("Dockworkers at Haifa port announce 48-hour strike over pay", "Israel's ports union said...", "labour_strike"),
+    ("Port strike halts cargo at Jebel Ali", "", "labour_strike"),
+    ("Jebel Ali terminal closed for maintenance", "", "closure"),
+])
+def test_heuristic_strike_attack_vs_labour(cfg, title, text, expected):
+    from port_monitor.classify import HeuristicClassifier
+    from port_monitor.models import Article
+    from datetime import datetime, timezone
+    a = Article(title=title, url="https://x", source="t", text=text, published=datetime.now(timezone.utc))
+    assert HeuristicClassifier(cfg)(a)["event_type"] == expected
