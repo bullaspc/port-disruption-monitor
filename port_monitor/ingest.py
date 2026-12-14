@@ -273,21 +273,24 @@ def fetch_gdelt_files(cfg: dict, fetch_log: list | None = None,
         if old.name not in keep:
             old.unlink(missing_ok=True)
 
-    def one(item: tuple[str, str]) -> tuple[list[dict], int]:
-        ts, url = item
-        entry = {"type": "GDELT", "name": f"GDELT file {ts}", "url": url}
-        _starting(notify, entry)
+    def one(url: str) -> tuple[list[dict], str]:
+        # Worker threads only download: Streamlit UI calls (notify) must stay on the script thread.
         try:
-            hits, status = _gkg_file(url, match, cache)
-            _record(fetch_log, entry, notify, status=status, items=len(hits))
-            return hits, 0
+            return _gkg_file(url, match, cache)
         except Exception as e:
-            log.warning("GDELT file %s failed: %s", ts, e)
-            _record(fetch_log, entry, notify, status=f"error: {e}"[:120], items=0)
-            return [], 1
+            return [], f"error: {e}"[:120]
 
+    results = []
     with ThreadPoolExecutor(max_workers=cfg["sources"]["gdelt"].get("file_workers", 4)) as ex:
-        results = list(ex.map(one, files))
+        futures = [(ts, url, ex.submit(one, url)) for ts, url in files]
+        for ts, url, fut in futures:          # in order, on this thread
+            entry = {"type": "GDELT", "name": f"GDELT file {ts}", "url": url}
+            _starting(notify, entry)
+            hits, status = fut.result()
+            if status.startswith("error"):
+                log.warning("GDELT file %s failed: %s", ts, status)
+            _record(fetch_log, entry, notify, status=status, items=len(hits))
+            results.append((hits, int(status.startswith("error"))))
     out, seen = [], set()
     for hits, _ in results:
         for h in hits:

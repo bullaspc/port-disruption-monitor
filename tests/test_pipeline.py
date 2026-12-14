@@ -446,3 +446,16 @@ def test_admin_page_renders():
     assert not at.exception
     assert [t.label for t in at.toggle] == ["GDELT", "UKMTO incidents", "Google News searches",
                                             "Also search the open web"]
+
+
+def test_gdelt_files_notify_only_on_calling_thread(cfg, monkeypatch, tmp_path):
+    """Streamlit raises NoSessionContext if progress is reported from a worker thread."""
+    import threading
+    import requests
+    from port_monitor import ingest
+    cfg["storage"]["sqlite_path"] = str(tmp_path / "db.sqlite")
+    resp = requests.Response(); resp.status_code = 200; resp._content = _gkg_zip([])
+    monkeypatch.setattr(ingest.requests, "get", lambda u, **k: resp)
+    main, threads = threading.current_thread(), set()
+    ingest.fetch_gdelt_files(cfg, notify=lambda row: threads.add(threading.current_thread()))
+    assert threads == {main}
