@@ -40,6 +40,16 @@ with st.sidebar:
     acfg = cfg.get("ais", {})
     show_ais = st.toggle("Live vessel positions (AIS)", value=acfg.get("enabled", False),
                          help="Cargo ships and tankers around each port and chokepoint, from Open Waters AIS.")
+    if show_ais:
+        with st.expander("🚢 Vessel filters"):
+            f_state = st.multiselect("State", ["under way", "at anchor", "moored", "stopped", "aground", "unknown"],
+                                     placeholder="All")
+            f_cat = st.multiselect("Type", ["cargo", "tanker", "other", "unknown"], placeholder="All")
+            f_area = st.multiselect("Area", [x["name"] for x in cfg["ports"] + cfg["chokepoints"]], placeholder="All")
+            f_text = st.text_input("Name, MMSI or IMO contains")
+            f_ours = st.checkbox("Only vessels in my schedule (by IMO)")
+            show_names = st.toggle("Vessel names on map", value=True,
+                                   help="Small labels that appear as you zoom in to a port.")
 
 # ---------------------------------------------------------------- search progress
 STAGE_LABEL = {"collect": "Searching sources", "filter": "Pre-filtering", "classify": "Classifying",
@@ -197,12 +207,18 @@ m = leaders.copy()
 m[["lat", "lon"]] = m.apply(lambda r: pd.Series(coords(r)), axis=1)
 m = m.dropna(subset=["lat"])
 m["color"] = m["severity"].map(SEV_RGB)
-m["radius"] = m["severity"] * 25000
+m["fill"] = m["color"].apply(lambda c: [*c, 45])     # translucent: what is underneath stays readable
+m["radius"] = 8 + 4 * m["severity"]                  # pixels, so circles do not swallow a zoomed-in port
 m["place"] = m["port_name"].fillna(m["chokepoint"])
 m["tip"] = m["place"] + " · S" + m["severity"].astype(str) + "\n" + m["title"]
-# Always open on the configured region, never re-centred on the events shown
+# NB pydeck evaluates bare string arguments as JS expressions: literal strings need inner quotes ('"pixels"').
+# Opens on the configured region, never re-centred on the events shown; "Map focus" zooms to one place
 mv = cfg.get("map", {})
-view_state = pdk.ViewState(latitude=mv.get("latitude", 23), longitude=mv.get("longitude", 45), zoom=mv.get("zoom", 3.0))
+focus_opts = {"Whole region": None, **{f"⚓ {p['name']}": (p["lat"], p["lon"], 9.5) for p in cfg["ports"]},
+              **{f"🌊 {c['name']}": (c["lat"], c["lon"], 6.5) for c in cfg["chokepoints"]}}
+focus = focus_opts[st.selectbox("Map focus", list(focus_opts), help="Zoom to a port to see the vessels there.")]
+view_state = (pdk.ViewState(latitude=focus[0], longitude=focus[1], zoom=focus[2]) if focus else
+              pdk.ViewState(latitude=mv.get("latitude", 23), longitude=mv.get("longitude", 45), zoom=mv.get("zoom", 3.0)))
 
 # ---------------------------------------------------------------- live weather + cyclones
 WX_TTL = 60 * wcfg.get("refresh_minutes", 30)
@@ -235,8 +251,8 @@ def cyclones():
 
 
 AIS_TTL = 60 * acfg.get("refresh_minutes", 15)
-AIS_RGB = {"under way": [14, 116, 144], "at anchor": [234, 88, 12], "moored": [100, 116, 139],
-           "stopped": [161, 98, 7], "aground": [190, 18, 60], "unknown": [148, 163, 184]}
+AIS_RGB = {"under way": [2, 132, 199], "at anchor": [217, 70, 239], "moored": [30, 41, 59],
+           "stopped": [234, 179, 8], "aground": [190, 18, 60], "unknown": [148, 163, 184]}
 
 
 @st.cache_data(ttl=AIS_TTL, show_spinner=False)
@@ -251,8 +267,29 @@ def ais_snapshot():
     return snap, credit_line(credits, snap), None
 
 
+def filter_vessels(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply the sidebar vessel filters (empty selection = all)."""
+    if df.empty:
+        return df
+    keep = pd.Series(True, index=df.index)
+    for col, sel in (("state", f_state), ("category", f_cat), ("area", f_area)):
+        if sel:
+            keep &= df[col].isin(sel)
+    if f_text.strip():
+        q = f_text.strip().upper()
+        keep &= (df["name"].fillna("").str.upper().str.contains(q, regex=False)
+                 | df["mmsi"].astype(str).str.contains(q, regex=False)
+                 | df["imo"].astype("Int64").astype(str).str.contains(q, regex=False))
+    if f_ours:
+        from port_monitor.ais import scheduled_in_snapshot
+        keep &= df.index.isin(scheduled_in_snapshot(df, schedule).index)
+    return df[keep]
+
+
 layers = []
 ais, ais_credit, ais_err = ais_snapshot() if show_ais else (pd.DataFrame(), "", None)
+ais_total = len(ais)
+ais = filter_vessels(ais) if show_ais else ais
 wx, wx_err = port_weather() if show_wx else (pd.DataFrame(), None)
 tc, tc_shapes, tc_err = cyclones() if show_tc else (pd.DataFrame(), [], None)
 
@@ -266,19 +303,10 @@ for shape in tc_shapes:  # cone / wind field / track below the markers
         layers.append(pdk.Layer("PathLayer", paths, get_path="path", get_color=[127, 29, 29],
                                 width_min_pixels=2, pickable=True))
 
-layers.append(pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "radius", "tip"]],
-                        get_position="[lon, lat]", get_fill_color="color", get_radius="radius",
-                        opacity=0.6, pickable=True))
-
-if not ais.empty:
-    a = ais.copy()
-    a["color"] = a["state"].map(AIS_RGB).apply(lambda c: c if isinstance(c, list) else AIS_RGB["unknown"])
-    a["tip"] = ("🚢 " + a["name"].replace("", "unnamed") + " · " + a["category"] + " · " + a["state"]
-                + "\n" + a["sog"].fillna(0).astype(str) + " kn · to " + a["destination"].fillna("?").astype(str)
-                + " · seen " + a["age_min"].fillna(-1).astype(int).astype(str) + " min ago")
-    layers.append(pdk.Layer("ScatterplotLayer", a[["lat", "lon", "color", "tip"]], get_position="[lon, lat]",
-                            get_fill_color="color", get_radius=1, radius_min_pixels=2.5, radius_max_pixels=2.5,
-                            pickable=True))
+layers.append(pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "fill", "radius", "tip"]],
+                        get_position="[lon, lat]", get_fill_color="fill", get_line_color="color",
+                        get_radius="radius", radius_units='"pixels"', stroked=True, line_width_min_pixels=2.5,
+                        pickable=True))
 
 if not wx.empty:
     w = wx.copy()
@@ -290,6 +318,23 @@ if not wx.empty:
     layers.append(pdk.Layer("ScatterplotLayer", w, get_position="[lon, lat]", get_fill_color="color",
                             get_radius=1, radius_min_pixels=6, radius_max_pixels=6, stroked=True,
                             get_line_color=[255, 255, 255], line_width_min_pixels=1.5, pickable=True))
+
+if not ais.empty:  # on top of everything but the cyclone markers; grows a little as you zoom in
+    a = ais.copy()
+    a["color"] = a["state"].map(AIS_RGB).apply(lambda c: c if isinstance(c, list) else AIS_RGB["unknown"])
+    a["tip"] = ("🚢 " + a["name"].replace("", "unnamed") + " · " + a["category"] + " · " + a["state"]
+                + "\n" + a["sog"].fillna(0).astype(str) + " kn · to " + a["destination"].fillna("?").astype(str)
+                + " · seen " + a["age_min"].fillna(-1).astype(int).astype(str) + " min ago")
+    layers.append(pdk.Layer("ScatterplotLayer", a[["lat", "lon", "color", "tip"]], get_position="[lon, lat]",
+                            get_fill_color="color", get_radius=400, radius_min_pixels=3.5, radius_max_pixels=8,
+                            stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1, pickable=True))
+    if show_names:  # size in metres: invisible at region scale, ~10 px when zoomed to a port
+        a["label"] = a["name"].where(a["name"].fillna("") != "", a["mmsi"].astype(str))
+        layers.append(pdk.Layer("TextLayer", a[["lat", "lon", "label"]], get_position="[lon, lat]",
+                                get_text="label", get_size=2000, size_units='"meters"', size_max_pixels=13,
+                                font_weight='"bold"',
+                                get_color=[15, 23, 42], get_pixel_offset=[0, -12], get_alignment_baseline="'bottom'",
+                                font_settings={"sdf": True}, outline_width=2, outline_color=[255, 255, 255]))
 
 if not tc.empty:
     t = tc.copy()
@@ -312,8 +357,13 @@ def map_legend(weather: bool, cyclones: bool, vessels: bool = False) -> str:
                 f'background:{rgb(c)};opacity:{alpha};border:1.5px solid {ring};vertical-align:middle;'
                 f'margin:0 3px 0 10px"></span>')
 
-    rows = ["<b>Disruptions</b> (big circles, size = severity)"
-            + "".join(dot(SEV_RGB[k], 8 + 2 * k, rgb(SEV_RGB[k]), 0.6) + f"S{k}" for k in range(1, 6))]
+    def ring(c, size):
+        return (f'<span style="display:inline-block;width:{size}px;height:{size}px;border-radius:50%;'
+                f'background:rgba({c[0]},{c[1]},{c[2]},.18);border:2.5px solid {rgb(c)};vertical-align:middle;'
+                f'margin:0 3px 0 10px"></span>')
+
+    rows = ["<b>Disruptions</b> (rings, size = severity)"
+            + "".join(ring(SEV_RGB[k], 8 + 2 * k) + f"S{k}" for k in range(1, 6))]
     if weather:
         t = wcfg.get("thresholds", {})
         w, x = t.get("watch", {}), t.get("warning", {})
@@ -323,8 +373,8 @@ def map_legend(weather: bool, cyclones: bool, vessels: bool = False) -> str:
                     + dot(WX_RGB["warning"])
                     + f"warning: wind ≥{x.get('wind_kn')} kn, waves ≥{x.get('wave_m')} m, vis &lt;{x.get('visibility_km')} km")
     if vessels:
-        rows.append("<b>Vessels (AIS)</b> (tiny dots: cargo ships &amp; tankers)"
-                    + "".join(dot(AIS_RGB[k], 6) + k for k in ("under way", "at anchor", "moored", "stopped")))
+        rows.append("<b>Vessels (AIS)</b> (cargo ships &amp; tankers; pick a port in Map focus)"
+                    + "".join(dot(AIS_RGB[k], 9) + k for k in ("under way", "at anchor", "moored", "stopped")))
     if cyclones:
         rows.append("<b>Tropical cyclones</b> (GDACS alert)"
                     + "".join(dot(TC_RGB[k], 12, "#000") + k for k in ("Green", "Orange", "Red"))
@@ -340,12 +390,14 @@ def map_legend(weather: bool, cyclones: bool, vessels: bool = False) -> str:
 _, map_col, _ = st.columns([1, 3, 1])
 with map_col:
     st.pydeck_chart(pdk.Deck(map_style=None, initial_view_state=view_state, layers=layers,
-                             tooltip={"text": "{tip}"}), height=300)
+                             tooltip={"text": "{tip}"}), height=450 if focus else 300)
     st.markdown(map_legend(show_wx, show_tc, show_ais and not ais.empty), unsafe_allow_html=True)
     if show_wx and wx_err:
         st.caption(f"⚠️ Port weather unavailable: {wx_err}")
     if show_ais and ais_err:
         st.caption(f"⚠️ Vessel positions unavailable: {ais_err}")
+    elif show_ais and ais_total and ais.empty:
+        st.caption(f"No vessels match the sidebar filters ({ais_total} in the snapshot).")
 
 if show_tc:
     radius = wcfg.get("cyclones", {}).get("alert_radius_km", 1000)
@@ -376,8 +428,9 @@ if show_wx and not wx.empty:
 if show_ais and not ais.empty:
     from port_monitor.ais import area_summary, scheduled_in_snapshot
     summ = area_summary(ais, view)
-    with st.expander(f"🚢 Vessels in monitored areas now — {len(ais)} cargo ships & tankers, "
-                     f"{int(summ['at_anchor'].sum())} at anchor"):
+    with st.expander(f"🚢 Vessels in monitored areas now — {len(ais)} cargo ships & tankers"
+                     + (f" (filtered from {ais_total})" if len(ais) < ais_total else "")
+                     + f", {int(summ['at_anchor'].sum())} at anchor"):
         st.caption("At-anchor counts off a port are a congestion signal. Snapshot taken "
                    f"{pd.to_datetime(ais['snapshot_at'].iloc[0]):%d %b %H:%M} UTC, refreshed every "
                    f"{AIS_TTL // 60} min. Coverage has gaps (no receivers in parts of the Red Sea and Gulf). "
