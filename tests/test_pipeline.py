@@ -560,3 +560,26 @@ def test_store_migrates_old_database(tmp_path):
     con.close()
     cols = {r[1] for r in Store(str(path)).con.execute("PRAGMA table_info(events)")}
     assert {"article_type", "dedupe_decision", "related_cluster", "dedupe_reason"} <= cols
+
+
+def test_resumed_update_closes_original_event(cfg, monkeypatch):
+    import port_monitor.pipeline as pl
+    from port_monitor.impact import find_impacted, load_schedule
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    store = pl.Store(cfg["storage"]["sqlite_path"])
+    now = datetime.now(timezone.utc).isoformat()
+    store.insert(_ev("orig", "Jeddah Islamic Port terminal closed after fire at container yard", port_unlocode="SAJED",
+                     port_name="Jeddah", event_type="closure", published=now, relevant=1, confidence=0.9,
+                     url="https://x/jeddah-fire", source="t", operational_impact="Berths closed."))
+    cfg["weather"]["enabled"] = cfg["weather"]["cyclones"]["enabled"] = False   # no network
+    monkeypatch.setattr(pl.ingest, "collect", lambda *a, **k: [Article(
+        title="Jeddah Islamic Port terminal resumes operations after container yard fire",
+        url="https://x/jeddah-resumes", published=datetime.now(timezone.utc), source="t")])
+    stats = pl.run(cfg, use_llm=False, send_alerts=False)
+    assert stats["updates_new"] == 1 and stats["closed_events"] == 1
+    df = store.events_df(days=7)
+    orig = df[df["uid"] == "orig"].iloc[0]
+    assert orig["status"] == "resolved" and orig["closed_by"] == df[df["uid"] != "orig"].iloc[0]["uid"]
+    sched = load_schedule(str(pl.Path(cfg["_root"]) / cfg["pipeline"]["schedule_path"]))
+    imp = find_impacted(df, sched)
+    assert imp.empty or "orig" not in set(imp["event_uid"])

@@ -15,7 +15,7 @@ from .dedupe import DedupeJudge, drop_seen, resolve
 from .filters import drop_opinion, prefilter
 from .impact import exposed_vessels, find_impacted, load_schedule
 from .report import build_digest, executive_summary, send_cyclone_alert, send_teams_alert, send_weather_alert
-from .store import Store, write_bigquery
+from .store import Store, close_bigquery, write_bigquery
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     dcfg = cfg["pipeline"].get("dedupe", {})
     judge = DedupeJudge(cfg["llm"]["model"]) if classifier.name == "claude" and dcfg.get("llm", True) else None
     cand_kw = {k: dcfg[k] for k in ("max_candidates", "min_similarity", "cross_place_similarity") if k in dcfg}
-    new_events = []
+    new_events, closures = [], {}  # closures: {closed cluster_id: uid of the resolving update}
     for a, r in sorted(results, key=lambda x: x[0].published):
         port = ports.get(r.get("port_unlocode") or "")
         article_type = r.get("article_type") or "news"
@@ -83,6 +83,13 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
         else:
             ev["cluster_id"] = ev["uid"]
         store.insert(ev)
+        if ev.get("dedupe_decision") == "update" and ev["status"] == "resolved":  # resumed -> close original
+            cid = ev["related_cluster"]
+            store.close_cluster(cid, ev["uid"])
+            closures[cid] = ev["uid"]
+            for row in recent:  # same rows as in new_events when the original came in this run
+                if row["cluster_id"] == cid:
+                    row["status"], row["closed_by"] = "resolved", ev["uid"]
         if ev["relevant"]:
             recent.append(ev)
             new_events.append(ev)
@@ -97,6 +104,8 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
 
     if cfg["storage"]["bigquery"]["enabled"] and new_events:
         write_bigquery(new_events, cfg["storage"]["bigquery"]["table"])
+    if cfg["storage"]["bigquery"]["enabled"]:
+        close_bigquery(closures, cfg["storage"]["bigquery"]["table"])
 
     # ---- impact + digest
     webhook = os.getenv(cfg["alerts"]["teams_webhook_env"], "")
@@ -125,7 +134,7 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     # ---- alerts: new cluster leaders above threshold
     # confidence gate only applies to Claude (the heuristic has a fixed low confidence)
     min_conf = cfg["llm"]["min_confidence"] if classifier.name == "claude" else 0.0
-    alerts = [e for e in new_events if e["cluster_id"] == e["uid"]
+    alerts = [e for e in new_events if e["cluster_id"] == e["uid"] and not e.get("closed_by")
               and e["severity"] >= cfg["alerts"]["severity_threshold"]
               and e["confidence"] >= min_conf]
     if send_alerts and webhook:
@@ -148,6 +157,7 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
              "candidates": len(candidates), "opinion_skipped": len(opinion), "new": len(fresh), "classified": len(results),
              "relevant_new": len(new_events),
              "distinct_new": distinct, "duplicates_new": dups, "updates_new": updates,
+             "closed_events": len(closures),
              "alerts": len(alerts), "impacted_calls": len(impacted),
              "cyclones_near_ports": 0 if cyclones is None else len(cyclones), "cyclone_alerts": cyclone_alerts,
              "weather_alert_ports": 0 if weather is None else len(weather), "weather_alerts": weather_alerted,

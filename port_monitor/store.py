@@ -14,17 +14,18 @@ COLUMNS = ["uid", "cluster_id", "detected_at", "published", "source", "title", "
            "relevant", "port_unlocode", "port_name", "country", "chokepoint", "event_type",
            "severity", "status", "expected_duration_days", "operational_impact", "summary",
            "confidence", "classifier", "alerted",
-           "article_type", "dedupe_decision", "related_cluster", "dedupe_reason"]
+           "article_type", "dedupe_decision", "related_cluster", "dedupe_reason", "closed_by"]
 
 # columns added after the first release: created on old databases at startup
-_ADDED = {"article_type": "TEXT", "dedupe_decision": "TEXT", "related_cluster": "TEXT", "dedupe_reason": "TEXT"}
+_ADDED = {"article_type": "TEXT", "dedupe_decision": "TEXT", "related_cluster": "TEXT", "dedupe_reason": "TEXT",
+          "closed_by": "TEXT"}
 
 DDL = """CREATE TABLE IF NOT EXISTS events (
     uid TEXT PRIMARY KEY, cluster_id TEXT, detected_at TEXT, published TEXT, source TEXT,
     title TEXT, url TEXT, relevant INTEGER, port_unlocode TEXT, port_name TEXT, country TEXT,
     chokepoint TEXT, event_type TEXT, severity INTEGER, status TEXT, expected_duration_days INTEGER,
     operational_impact TEXT, summary TEXT, confidence REAL, classifier TEXT, alerted INTEGER DEFAULT 0,
-    article_type TEXT, dedupe_decision TEXT, related_cluster TEXT, dedupe_reason TEXT
+    article_type TEXT, dedupe_decision TEXT, related_cluster TEXT, dedupe_reason TEXT, closed_by TEXT
 )"""
 
 
@@ -55,6 +56,14 @@ class Store:
                          f"VALUES ({','.join('?' * len(COLUMNS))})", vals)
         self.con.commit()
 
+    def close_cluster(self, cluster_id: str, by_uid: str) -> int:
+        """A 'resumed/resolved' update closes the event it updates: every row of that cluster becomes
+        status=resolved, with closed_by = the update's uid. Returns rows changed."""
+        cur = self.con.execute("UPDATE events SET status='resolved', closed_by=? "
+                               "WHERE cluster_id=? AND status!='resolved'", (by_uid, cluster_id))
+        self.con.commit()
+        return cur.rowcount
+
     def mark_alerted(self, uids: list[str]) -> None:
         self.con.executemany("UPDATE events SET alerted=1 WHERE uid=?", [(u,) for u in uids])
         self.con.commit()
@@ -75,6 +84,24 @@ class Store:
         for c in ("published", "detected_at"):
             df[c] = pd.to_datetime(df[c], utc=True, format="ISO8601")
         return df
+
+
+def close_bigquery(closures: dict[str, str], table: str) -> None:
+    """Mirror close_cluster in BigQuery: {cluster_id: closing uid}. Best effort (logged on failure)."""
+    if not closures:
+        return
+    try:
+        from google.cloud import bigquery
+        client = bigquery.Client()
+        for cid, by in closures.items():
+            client.query(
+                f"UPDATE `{table}` SET status = 'resolved', closed_by = @by "
+                "WHERE cluster_id = @cid AND status != 'resolved'",
+                job_config=bigquery.QueryJobConfig(query_parameters=[
+                    bigquery.ScalarQueryParameter("by", "STRING", by),
+                    bigquery.ScalarQueryParameter("cid", "STRING", cid)])).result()
+    except Exception as e:  # noqa: BLE001  e.g. closed_by column not created yet, or rows in streaming buffer
+        log.warning("BigQuery: could not close %d event(s): %s", len(closures), e)
 
 
 def write_bigquery(events: list[dict], table: str) -> None:
