@@ -362,7 +362,9 @@ else:
                  hide_index=True, width="stretch", height=full_height(len(impacted)))
 
 with st.expander("All items incl. duplicates (audit trail)"):
-    st.dataframe(view[["cluster_id", "uid", "source", "title", "severity", "confidence", "classifier"]],
+    cols = ["cluster_id", "dedupe_decision", "dedupe_reason", "related_cluster", "uid", "source", "title",
+            "severity", "confidence", "classifier", "article_type"]
+    st.dataframe(view[[c for c in cols if c in view.columns]].sort_values("cluster_id"),
                  hide_index=True, width="stretch")
 
 show_sources()

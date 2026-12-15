@@ -11,6 +11,11 @@ pipeline:
   lookback_hours: 24                # how far back to pull news
   fetch_fulltext: false             # true = download article body (needs trafilatura)
   dedupe_window_hours: 72           # cluster same-event stories within this window
+  dedupe:                           # reasoning step run when each event is saved
+    llm: true                       # Claude decides duplicate / update / new (falls back to rules offline)
+    max_candidates: 5               # closest recent clusters shown to the judge
+    min_similarity: 0.15            # title/summary overlap to be a candidate at the same port/chokepoint
+    cross_place_similarity: 0.5     # ...or at a different/unlabelled place (classifier tagged it differently)
   impact_horizon_days: 10           # look at vessel calls due in the next N days
   schedule_path: sample_data/vessel_schedule.csv   # vessel schedule CSV (relative to project root)
 
@@ -109,6 +114,17 @@ sources:
       - {name: Khaleej Times, domain: khaleejtimes.com}
       - {name: Zawya, domain: zawya.com}
       - {name: Times of Oman, domain: timesofoman.com}
+
+# Opinion / op-ed pieces are dropped before classification (Claude also flags any that get through).
+# Regexes, case-insensitive. url: matched on the link; title: on the headline; section: on RSS categories.
+opinion_filter:
+  enabled: true
+  url: ['/opinions?/', '/op-?eds?/', '/commentary/', '/editorials?/', '/columns?/', '/columnists?/',
+        '/blogs?/', '/letters?/', '/viewpoints?/', '/perspectives?/', '/podcasts?/', '/webinars?/']
+  title: ['^\s*(opinion|op-?ed|editorial|commentary|column|analysis|viewpoint|letter|podcast|webinar)\s*[:|\-\u2013]',
+          '[|\-\u2013]\s*(opinion|op-?ed|editorial|commentary|column)\s*$', '\bop-?ed\b',
+          '^\s*(why|how) .*\?\s*$', '\bletters? to the editor\b']
+  section: ['^(opinion|op-?ed|editorial|commentary|columns?|columnists?|viewpoint|blogs?|letters?|podcasts?)$']
 
 # Words that indicate a shipping context (at least one required)
 context_keywords: [port, ports, shipping, vessel, vessels, ship, ships, container, containers,

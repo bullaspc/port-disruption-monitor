@@ -106,6 +106,7 @@ def fetch_rss(feeds: list[dict], since: datetime, fetch_log: list | None = None,
                 published=published,
                 source=feed["name"],
                 text=_strip_html(e.get("summary", "")),
+                sections=[t.get("term", "") for t in e.get("tags", []) if t.get("term")],
             ))
         log.info("RSS %-25s -> %d items", feed["name"], len(parsed.entries))
         _record(fetch_log, entry, notify, status=f"HTTP {resp.status_code}", items=len(out) - before)

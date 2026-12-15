@@ -36,6 +36,37 @@ class Gazetteer:
         return has_place and has_context and bool(a.matched_keywords)
 
 
+class OpinionFilter:
+    """Op-eds, editorials, columns, letters, podcasts: commentary, not reports of a disruption."""
+
+    def __init__(self, cfg: dict):
+        oc = cfg.get("opinion_filter") or {}
+        self.enabled = oc.get("enabled", True)
+        comp = lambda key: [re.compile(p, re.IGNORECASE) for p in oc.get(key, [])]  # noqa: E731
+        self.url, self.title, self.section = comp("url"), comp("title"), comp("section")
+
+    def reason(self, a: Article) -> str | None:
+        """Why the article looks like opinion, or None."""
+        if not self.enabled:
+            return None
+        for pats, field_, values in ((self.url, "url", [a.url]), (self.title, "title", [a.title]),
+                                     (self.section, "section", [s.strip() for s in a.sections])):
+            for v in values:
+                if any(p.search(v or "") for p in pats):
+                    return f"{field_}: {v}"
+        return None
+
+
+def drop_opinion(articles: list[Article], cfg: dict) -> tuple[list[Article], list[tuple[Article, str]]]:
+    """(kept, [(dropped article, reason)])."""
+    f = OpinionFilter(cfg)
+    kept, dropped = [], []
+    for a in articles:
+        r = f.reason(a)
+        (dropped.append((a, r)) if r else kept.append(a))
+    return kept, dropped
+
+
 def prefilter(articles: list[Article], cfg: dict) -> list[Article]:
     gz = Gazetteer(cfg)
     return [a for a in articles if a.title and gz.is_candidate(a)]

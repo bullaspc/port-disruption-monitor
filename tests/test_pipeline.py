@@ -459,3 +459,104 @@ def test_gdelt_files_notify_only_on_calling_thread(cfg, monkeypatch, tmp_path):
     main, threads = threading.current_thread(), set()
     ingest.fetch_gdelt_files(cfg, notify=lambda row: threads.add(threading.current_thread()))
     assert threads == {main}
+
+
+# ---------------------------------------------------------------- opinion pieces + dedupe reasoning
+def _ev(uid, title, **kw):
+    base = {"uid": uid, "cluster_id": uid, "title": title, "summary": "", "port_unlocode": "AEJEA",
+            "port_name": "Jebel Ali", "chokepoint": None, "event_type": "accident", "severity": 4,
+            "status": "ongoing", "published": "2026-12-15T08:00:00+00:00"}
+    return {**base, **kw}
+
+
+def test_opinion_pieces_are_dropped(cfg):
+    from port_monitor.filters import drop_opinion
+    news = art("Houthi drone hits tanker near Bab el-Mandeb")
+    oped = [art("Opinion: The Red Sea crisis shows shipping must rethink risk"),
+            art("Why the Strait of Hormuz still matters for container lines?"),
+            Article(title="Red Sea attacks and the cost of insurance", url="https://x.com/opinion/red-sea-cost",
+                    published=datetime.now(timezone.utc), source="t"),
+            Article(title="Hormuz is a test for the shipping industry", url="https://x.com/2026/hormuz",
+                    published=datetime.now(timezone.utc), source="t", sections=["Commentary"])]
+    kept, dropped = drop_opinion([news, *oped], cfg)
+    assert kept == [news] and len(dropped) == 4
+
+
+def test_classifier_opinion_label_is_not_relevant(cfg, monkeypatch):
+    import port_monitor.pipeline as pl
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    orig = HeuristicClassifier.__call__
+    monkeypatch.setattr(HeuristicClassifier, "__call__", lambda self, a: {
+        **orig(self, a), "article_type": "opinion" if "Haifa" in a.title else "news"})
+    stats = pl.run(cfg, demo=True, use_llm=False, send_alerts=False)
+    df = pl.Store(cfg["storage"]["sqlite_path"]).events_df(days=7, relevant_only=False)
+    haifa = df[df["title"].str.contains("Haifa")]
+    assert not haifa.empty and (haifa["relevant"] == 0).all() and (haifa["article_type"] == "opinion").all()
+    assert stats["distinct_new"] == 8
+
+
+def test_resolve_reworded_story_with_other_type_is_duplicate():
+    from port_monitor.dedupe import resolve
+    first = _ev("a", "Jebel Ali terminal operations suspended after fire at container yard")
+    dup = _ev("b", "Container yard fire suspends operations at Jebel Ali terminal", event_type="closure")
+    resolve(dup, [first])
+    assert dup["cluster_id"] == "a" and dup["dedupe_decision"] == "duplicate" and dup["related_cluster"] is None
+
+
+def test_resolve_resolution_is_a_meaningful_update():
+    from port_monitor.dedupe import resolve
+    first = _ev("a", "Jebel Ali terminal operations suspended after fire at container yard")
+    upd = _ev("b", "Jebel Ali terminal resumes operations after container yard fire", status="resolved", severity=1)
+    resolve(upd, [first])
+    assert upd["dedupe_decision"] == "update" and upd["cluster_id"] == "b" and upd["related_cluster"] == "a"
+
+
+def test_resolve_other_port_and_syndicated_copy():
+    from port_monitor.dedupe import resolve
+    first = _ev("a", "Jebel Ali terminal operations suspended after fire at container yard - Reuters")
+    other = resolve(_ev("b", "Fire at container yard suspends Jeddah terminal", port_unlocode="SAJED"), [first])
+    assert other["dedupe_decision"] == "new" and other["cluster_id"] == "b"
+    # same wire story, classifier tagged it with no port: exact headline still matches
+    copy = resolve(_ev("c", "Jebel Ali terminal operations suspended after fire at container yard | Splash247",
+                       port_unlocode=None), [first])
+    assert copy["dedupe_decision"] == "duplicate" and copy["cluster_id"] == "a"
+    # a short "Place - what" headline is not mistaken for an outlet suffix
+    from port_monitor.dedupe import normalize_title
+    assert normalize_title("Jebel Ali - fire halts berths") == "jebel ali fire halts berths"
+
+
+def test_dedupe_judge_uses_claude_decision_and_falls_back():
+    from port_monitor.dedupe import DedupeJudge, find_candidates
+    first = _ev("a", "Houthi drones attack container ship in Red Sea", port_unlocode=None, chokepoint="Red Sea",
+                event_type="security", severity=5)
+    new = _ev("b", "Second vessel struck by drone off Yemen in Red Sea", port_unlocode=None, chokepoint="Red Sea",
+              event_type="security", severity=5)
+    cands = find_candidates(new, [first])
+    assert cands and cands[0]["cluster_id"] == "a"
+
+    def client(payload=None, boom=False):
+        def create(**kw):
+            if boom:
+                raise RuntimeError("API down")
+            assert "cluster_id=a" in kw["messages"][0]["content"]
+            return SimpleNamespace(content=[SimpleNamespace(type="tool_use", input=payload)])
+        return SimpleNamespace(messages=SimpleNamespace(create=create))
+
+    res = DedupeJudge("m", client({"reasoning": "Different vessel, new attack.", "decision": "new",
+                                   "cluster_id": None}))(new, cands)
+    assert res == {"decision": "new", "cluster_id": None, "reason": "Different vessel, new attack."}
+    res = DedupeJudge("m", client({"reasoning": "Same.", "decision": "duplicate", "cluster_id": "zzz"}))(new, cands)
+    assert res["cluster_id"] == "a"                      # invalid id -> closest candidate
+    assert DedupeJudge("m", client(boom=True))(new, cands)["decision"] in ("duplicate", "update", "new")
+
+
+def test_store_migrates_old_database(tmp_path):
+    import sqlite3
+    from port_monitor.store import Store
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE events (uid TEXT PRIMARY KEY, cluster_id TEXT, published TEXT, relevant INTEGER)")
+    con.commit()
+    con.close()
+    cols = {r[1] for r in Store(str(path)).con.execute("PRAGMA table_info(events)")}
+    assert {"article_type", "dedupe_decision", "related_cluster", "dedupe_reason"} <= cols

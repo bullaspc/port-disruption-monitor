@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from .config import port_lookup
-from .models import EVENT_TYPES, STATUSES, Article
+from .models import ARTICLE_TYPES, EVENT_TYPES, STATUSES, Article
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +24,10 @@ TOOL = {
     "input_schema": {
         "type": "object",
         "properties": {
+            "article_type": {"type": "string", "enum": ARTICLE_TYPES,
+                             "description": "news = reports a concrete event; official_advisory = UKMTO/MARAD/"
+                                            "authority notice; analysis = background/explainer/outlook with no new "
+                                            "event; opinion = op-ed, editorial, column, commentary, letter."},
             "relevant": {"type": "boolean",
                          "description": "True only if the article reports an actual or expected disruption "
                                         "affecting a Middle East port or maritime chokepoint."},
@@ -38,7 +42,7 @@ TOOL = {
             "summary": {"type": "string", "description": "Neutral one-sentence summary of the event."},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         },
-        "required": ["relevant", "port_unlocode", "chokepoint", "event_type", "severity", "status",
+        "required": ["article_type", "relevant", "port_unlocode", "chokepoint", "event_type", "severity", "status",
                      "expected_duration_days", "operational_impact", "summary", "confidence"],
     },
 }
@@ -47,6 +51,10 @@ SYSTEM = f"""You are a maritime operations risk analyst for a global container s
 Assess news articles for disruptions at Middle East ports and chokepoints that could affect
 cargo vessels: berthing delays, closures, transit risk, rerouting, cargo handling.
 Business news (volumes, investments, appointments) is NOT a disruption -> relevant=false.
+Opinion pieces (op-eds, editorials, columns, commentary, letters) -> article_type=opinion, relevant=false.
+Analysis/explainers that only discuss background, risks or forecasts without reporting a new concrete
+event -> article_type=analysis, relevant=false. Judge by the writing, not just the headline: first-person
+argument, "should"/"must" recommendations and an author's view mean opinion.
 Use only facts in the article; do not speculate beyond it.
 {SEVERITY_RUBRIC}
 Always answer by calling the record_disruption tool."""
@@ -108,7 +116,7 @@ class HeuristicClassifier:
         port = a.matched_ports[0] if a.matched_ports else None
         where = self.ports[port]["name"] if port else (a.matched_chokepoints[0] if a.matched_chokepoints else "area")
         return {
-            "relevant": True, "port_unlocode": port,
+            "article_type": "news", "relevant": True, "port_unlocode": port,
             "chokepoint": a.matched_chokepoints[0] if a.matched_chokepoints else None,
             "event_type": event_type, "severity": severity, "status": status,
             "expected_duration_days": None,

@@ -13,13 +13,18 @@ log = logging.getLogger(__name__)
 COLUMNS = ["uid", "cluster_id", "detected_at", "published", "source", "title", "url",
            "relevant", "port_unlocode", "port_name", "country", "chokepoint", "event_type",
            "severity", "status", "expected_duration_days", "operational_impact", "summary",
-           "confidence", "classifier", "alerted"]
+           "confidence", "classifier", "alerted",
+           "article_type", "dedupe_decision", "related_cluster", "dedupe_reason"]
+
+# columns added after the first release: created on old databases at startup
+_ADDED = {"article_type": "TEXT", "dedupe_decision": "TEXT", "related_cluster": "TEXT", "dedupe_reason": "TEXT"}
 
 DDL = """CREATE TABLE IF NOT EXISTS events (
     uid TEXT PRIMARY KEY, cluster_id TEXT, detected_at TEXT, published TEXT, source TEXT,
     title TEXT, url TEXT, relevant INTEGER, port_unlocode TEXT, port_name TEXT, country TEXT,
     chokepoint TEXT, event_type TEXT, severity INTEGER, status TEXT, expected_duration_days INTEGER,
-    operational_impact TEXT, summary TEXT, confidence REAL, classifier TEXT, alerted INTEGER DEFAULT 0
+    operational_impact TEXT, summary TEXT, confidence REAL, classifier TEXT, alerted INTEGER DEFAULT 0,
+    article_type TEXT, dedupe_decision TEXT, related_cluster TEXT, dedupe_reason TEXT
 )"""
 
 
@@ -29,6 +34,10 @@ class Store:
         self.con = sqlite3.connect(path)
         self.con.row_factory = sqlite3.Row
         self.con.execute(DDL)
+        have = {r[1] for r in self.con.execute("PRAGMA table_info(events)")}
+        for col, typ in _ADDED.items():
+            if col not in have:
+                self.con.execute(f"ALTER TABLE events ADD COLUMN {col} {typ}")
         self.con.execute("CREATE TABLE IF NOT EXISTS sent_alerts (key TEXT PRIMARY KEY, sent_at TEXT)")
 
     def seen_uids(self) -> set[str]:
@@ -74,6 +83,8 @@ def write_bigquery(events: list[dict], table: str) -> None:
         return
     from google.cloud import bigquery
     client = bigquery.Client()
-    job_cfg = bigquery.LoadJobConfig(write_disposition="WRITE_APPEND", autodetect=True)
+    job_cfg = bigquery.LoadJobConfig(
+        write_disposition="WRITE_APPEND", autodetect=True,
+        schema_update_options=[bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION])  # new dedupe columns
     client.load_table_from_json(events, table, job_config=job_cfg).result()
     log.info("BigQuery: appended %d rows to %s", len(events), table)

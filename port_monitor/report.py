@@ -207,7 +207,8 @@ def send_teams_alert(event: dict, webhook_url: str, exposure: str = "") -> bool:
     """Post an Adaptive Card to a Teams 'Workflows' incoming webhook."""
     card = {"type": "AdaptiveCard", "version": "1.4", "body": [
         {"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": True,
-         "text": f"⚠️ S{event['severity']} {event['event_type'].replace('_', ' ')} – "
+         "text": f"{'🔄 Update: ' if event.get('dedupe_decision') == 'update' else '⚠️ '}"
+                 f"S{event['severity']} {event['event_type'].replace('_', ' ')} – "
                  f"{event.get('port_name') or event.get('chokepoint')}"},
         {"type": "TextBlock", "wrap": True, "text": event["summary"]},
         {"type": "TextBlock", "wrap": True, "text": f"**Impact:** {event['operational_impact']}"},

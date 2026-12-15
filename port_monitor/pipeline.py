@@ -11,8 +11,8 @@ from typing import Callable
 from . import ingest
 from .classify import classify_all, get_classifier
 from .config import port_lookup
-from .dedupe import assign_cluster, drop_seen
-from .filters import prefilter
+from .dedupe import DedupeJudge, drop_seen, resolve
+from .filters import drop_opinion, prefilter
 from .impact import exposed_vessels, find_impacted, load_schedule
 from .report import build_digest, executive_summary, send_cyclone_alert, send_teams_alert, send_weather_alert
 from .store import Store, write_bigquery
@@ -41,10 +41,13 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
              f"{len(raw)} articles from {len(fetch_log)} source(s)" + (f", {failed} failed" if failed else ""))
 
     progress("filter", 0, 1, "Matching ports, chokepoints and disruption keywords")
-    candidates = prefilter(raw, cfg)
+    candidates, opinion = drop_opinion(prefilter(raw, cfg), cfg)
+    for a, why in opinion:
+        log.info("opinion piece skipped (%s): %s", why, a.title)
     fresh = drop_seen(candidates, store.seen_uids())
-    log.info("collected=%d  candidates=%d  new=%d", len(raw), len(candidates), len(fresh))
-    progress("filter", 1, 1, f"{len(candidates)} mention a monitored port/chokepoint, {len(fresh)} not seen before")
+    log.info("collected=%d  candidates=%d  opinion=%d  new=%d", len(raw), len(candidates), len(opinion), len(fresh))
+    progress("filter", 1, 1, f"{len(candidates)} mention a monitored port/chokepoint, {len(fresh)} not seen before"
+             + (f", {len(opinion)} opinion piece(s) skipped" if opinion else ""))
 
     if cfg["pipeline"]["fetch_fulltext"] and not demo:
         ingest.enrich_fulltext(fresh)
@@ -55,13 +58,18 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
                            progress=lambda d, t, title: progress("classify", d, t, title))
 
     recent = store.recent_relevant(cfg["pipeline"]["dedupe_window_hours"])
+    dcfg = cfg["pipeline"].get("dedupe", {})
+    judge = DedupeJudge(cfg["llm"]["model"]) if classifier.name == "claude" and dcfg.get("llm", True) else None
+    cand_kw = {k: dcfg[k] for k in ("max_candidates", "min_similarity", "cross_place_similarity") if k in dcfg}
     new_events = []
     for a, r in sorted(results, key=lambda x: x[0].published):
         port = ports.get(r.get("port_unlocode") or "")
+        article_type = r.get("article_type") or "news"
         ev = {
             "uid": a.uid, "detected_at": datetime.now(timezone.utc).isoformat(),
             "published": a.published.isoformat(), "source": a.source, "title": a.title, "url": a.url,
-            "relevant": int(bool(r["relevant"])),
+            "relevant": int(bool(r["relevant"]) and article_type != "opinion"),
+            "article_type": article_type,
             "port_unlocode": port["unlocode"] if port else None,
             "port_name": port["name"] if port else None, "country": port["country"] if port else None,
             "chokepoint": r.get("chokepoint"), "event_type": r["event_type"],
@@ -70,15 +78,21 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
             "operational_impact": r["operational_impact"], "summary": r["summary"],
             "confidence": float(r["confidence"]), "classifier": classifier.name, "alerted": 0,
         }
-        ev["cluster_id"] = assign_cluster(ev, recent) if ev["relevant"] else ev["uid"]
+        if ev["relevant"]:  # reasoning step: duplicate of a recent event, a material update, or new?
+            resolve(ev, recent, judge, **cand_kw)
+        else:
+            ev["cluster_id"] = ev["uid"]
         store.insert(ev)
         if ev["relevant"]:
             recent.append(ev)
             new_events.append(ev)
 
     distinct = len({e["cluster_id"] for e in new_events})
+    dups = sum(e["dedupe_decision"] == "duplicate" for e in new_events)
+    updates = sum(e["dedupe_decision"] == "update" for e in new_events)
     progress("classify", len(fresh), len(fresh),
-             f"{len(new_events)} relevant ({distinct} distinct event(s)) out of {len(results)} classified"
+             f"{len(new_events)} relevant ({distinct} distinct event(s), {dups} duplicate(s), {updates} update(s)) "
+             f"out of {len(results)} classified"
              if fresh else "Nothing new to classify")
 
     if cfg["storage"]["bigquery"]["enabled"] and new_events:
@@ -131,9 +145,9 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     progress("report", len(steps), len(steps), f"{len(impacted)} exposed vessel call(s), digest written")
 
     stats = {"collected": len(raw), "sources": len(fetch_log), "sources_failed": failed,
-             "candidates": len(candidates), "new": len(fresh), "classified": len(results),
+             "candidates": len(candidates), "opinion_skipped": len(opinion), "new": len(fresh), "classified": len(results),
              "relevant_new": len(new_events),
-             "distinct_new": distinct,
+             "distinct_new": distinct, "duplicates_new": dups, "updates_new": updates,
              "alerts": len(alerts), "impacted_calls": len(impacted),
              "cyclones_near_ports": 0 if cyclones is None else len(cyclones), "cyclone_alerts": cyclone_alerts,
              "weather_alert_ports": 0 if weather is None else len(weather), "weather_alerts": weather_alerted,
