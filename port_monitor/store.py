@@ -40,6 +40,8 @@ class Store:
             if col not in have:
                 self.con.execute(f"ALTER TABLE events ADD COLUMN {col} {typ}")
         self.con.execute("CREATE TABLE IF NOT EXISTS sent_alerts (key TEXT PRIMARY KEY, sent_at TEXT)")
+        from .ais import COLUMNS as AIS_COLUMNS
+        self.con.execute(f"CREATE TABLE IF NOT EXISTS ais_snapshots ({', '.join(AIS_COLUMNS)})")
 
     def seen_uids(self) -> set[str]:
         return {r[0] for r in self.con.execute("SELECT uid FROM events")}
@@ -63,6 +65,20 @@ class Store:
                                "WHERE cluster_id=? AND status!='resolved'", (by_uid, cluster_id))
         self.con.commit()
         return cur.rowcount
+
+    def save_ais(self, snap: pd.DataFrame, keep_days: int = 30) -> None:
+        """Append an AIS snapshot; drop snapshots older than keep_days."""
+        from .ais import COLUMNS as AIS_COLUMNS
+        if snap is not None and not snap.empty:
+            snap[AIS_COLUMNS].astype(object).where(snap[AIS_COLUMNS].notna(), None).to_sql(
+                "ais_snapshots", self.con, if_exists="append", index=False)
+        since = (datetime.now(timezone.utc) - timedelta(days=keep_days)).isoformat()
+        self.con.execute("DELETE FROM ais_snapshots WHERE snapshot_at < ?", (since,))
+        self.con.commit()
+
+    def latest_ais(self) -> pd.DataFrame:
+        return pd.read_sql_query("SELECT * FROM ais_snapshots WHERE snapshot_at = "
+                                 "(SELECT MAX(snapshot_at) FROM ais_snapshots)", self.con)
 
     def mark_alerted(self, uids: list[str]) -> None:
         self.con.executemany("UPDATE events SET alerted=1 WHERE uid=?", [(u,) for u in uids])

@@ -24,6 +24,7 @@ storage:
   bigquery:
     enabled: false
     table: my-project.port_ops.port_disruptions   # project.dataset.table
+    ais_table: ""                   # e.g. my-project.port_ops.ais_snapshots (empty = not uploaded)
 
 # Live weather at ports (Open-Meteo) and tropical cyclones (GDACS). Free, no API key.
 weather:
@@ -39,6 +40,20 @@ weather:
     enabled: true
     alert_radius_km: 1000           # dashboard banner, digest section and Teams alert within this range
     close_radius_km: 300            # Teams re-alerts when a storm moves this close, or its GDACS level rises
+
+# Vessel positions snapshot (Open Waters AIS, https://openwaters.io/api/ais/). Free for personal,
+# non-commercial use. Anonymous = 100 sq deg per request; set OPENWATERS_TOKEN (free personal token from
+# https://openwaters.io/ais/token) for 400. Set OPENWATERS_CONTACT to a URL or e-mail for the User-Agent,
+# as their policy asks. Coverage away from volunteer receivers comes mostly from AISHub and has gaps.
+ais:
+  enabled: true
+  refresh_minutes: 15               # dashboard cache
+  types: 70-89                      # ITU ship types: 70-79 cargo (incl. container), 80-89 tankers
+  max_age: 6h                       # drop stationary vessels last heard longer ago (API default 7 days)
+  port_box_deg: 0.4                 # box = port +/- this many degrees (anchorage included)
+  chokepoint_box_deg: 1.0           # per-entry `ais_box_deg` in ports/chokepoints overrides
+  token_env: OPENWATERS_TOKEN
+  keep_days: 30                     # snapshot history kept in SQLite
 
 # Dashboard map: always opens on this view (it is not re-centred on the events shown).
 # Frames every port and chokepoint below, Suez/Haifa to Bab el-Mandeb, in the 300 px-high map.

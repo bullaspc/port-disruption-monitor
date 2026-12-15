@@ -110,7 +110,7 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     # ---- impact + digest
     webhook = os.getenv(cfg["alerts"]["teams_webhook_env"], "")
     steps = ["Vessel exposure", "Tropical cyclones (GDACS)", "Port weather (Open-Meteo)",
-             "Executive summary", "HTML digest"] + (["Teams alerts"] if send_alerts and webhook else [])
+             "Vessel positions (Open Waters AIS)", "Executive summary", "HTML digest"] + (["Teams alerts"] if send_alerts and webhook else [])
     step = lambda i: progress("report", i, len(steps), steps[i])  # noqa: E731
     step(0)
     events_df = store.events_df(days=7)
@@ -124,10 +124,12 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
     step(2)
     weather, weather_calls, weather_note = _port_weather(cfg, schedule, demo)
     step(3)
-    summary = executive_summary(events_df, impacted, cfg["llm"]["model"], cyclones, weather)
+    ais = _ais_snapshot(cfg, store, events_df, schedule, out_dir, demo)
     step(4)
+    summary = executive_summary(events_df, impacted, cfg["llm"]["model"], cyclones, weather)
+    step(5)
     digest = build_digest(events_df, impacted, summary, out_dir, cyclones, cyclone_calls, cyclone_note,
-                          weather, weather_calls, weather_note)
+                          weather, weather_calls, weather_note, ais=ais)
     if not impacted.empty:
         impacted.to_csv(Path(out_dir) / "impacted_calls.csv", index=False)
 
@@ -138,7 +140,7 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
               and e["severity"] >= cfg["alerts"]["severity_threshold"]
               and e["confidence"] >= min_conf]
     if send_alerts and webhook:
-        step(5)
+        step(6)
         sent = []
         for e in alerts:
             exp = impacted[impacted["event_uid"] == e["uid"]] if not impacted.empty else impacted
@@ -161,8 +163,32 @@ def run(cfg: dict, demo: bool = False, use_llm: bool = True, schedule_path: str 
              "alerts": len(alerts), "impacted_calls": len(impacted),
              "cyclones_near_ports": 0 if cyclones is None else len(cyclones), "cyclone_alerts": cyclone_alerts,
              "weather_alert_ports": 0 if weather is None else len(weather), "weather_alerts": weather_alerted,
+             "ais_vessels": 0 if ais is None else len(ais["snapshot"]),
              "classifier": classifier.name, "digest": str(digest), "summary": summary}
     return stats
+
+
+def _ais_snapshot(cfg: dict, store: Store, events_df, schedule, out_dir: str, demo: bool) -> dict | None:
+    """Fetch, store and summarise vessel positions. None = section off (or offline demo)."""
+    acfg = cfg.get("ais", {})
+    if not acfg.get("enabled") or demo:
+        return None
+    from .ais import area_summary, credit_line, fetch_snapshot, scheduled_in_snapshot
+    try:
+        snap, credits = fetch_snapshot(cfg)
+    except Exception as e:  # noqa: BLE001  AIS is context, never a reason to fail the run
+        log.warning("AIS snapshot failed: %s", e)
+        return {"snapshot": [], "note": f"Vessel positions unavailable this run ({e})."}
+    store.save_ais(snap, acfg.get("keep_days", 30))
+    snap.to_csv(Path(out_dir) / "ais_snapshot.csv", index=False)
+    bq = cfg["storage"]["bigquery"]
+    if bq["enabled"] and bq.get("ais_table") and not snap.empty:
+        try:
+            write_bigquery(snap.astype(object).where(snap.notna(), None).to_dict("records"), bq["ais_table"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("BigQuery AIS upload failed: %s", e)
+    return {"snapshot": snap, "summary": area_summary(snap, events_df),
+            "ours": scheduled_in_snapshot(snap, schedule), "credit": credit_line(credits, snap), "note": ""}
 
 
 def _cyclones(cfg: dict, schedule, horizon: int, demo: bool):

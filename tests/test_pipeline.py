@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from port_monitor.classify import ClaudeClassifier, HeuristicClassifier
@@ -571,7 +572,7 @@ def test_resumed_update_closes_original_event(cfg, monkeypatch):
     store.insert(_ev("orig", "Jeddah Islamic Port terminal closed after fire at container yard", port_unlocode="SAJED",
                      port_name="Jeddah", event_type="closure", published=now, relevant=1, confidence=0.9,
                      url="https://x/jeddah-fire", source="t", operational_impact="Berths closed."))
-    cfg["weather"]["enabled"] = cfg["weather"]["cyclones"]["enabled"] = False   # no network
+    cfg["weather"]["enabled"] = cfg["weather"]["cyclones"]["enabled"] = cfg["ais"]["enabled"] = False  # no network
     monkeypatch.setattr(pl.ingest, "collect", lambda *a, **k: [Article(
         title="Jeddah Islamic Port terminal resumes operations after container yard fire",
         url="https://x/jeddah-resumes", published=datetime.now(timezone.utc), source="t")])
@@ -583,3 +584,70 @@ def test_resumed_update_closes_original_event(cfg, monkeypatch):
     sched = load_schedule(str(pl.Path(cfg["_root"]) / cfg["pipeline"]["schedule_path"]))
     imp = find_impacted(df, sched)
     assert imp.empty or "orig" not in set(imp["event_uid"])
+
+
+# ---------------------------------------------------------------- AIS snapshot (Open Waters)
+def _ais_feature(mmsi, lat, lon, **p):
+    return {"type": "Feature", "id": mmsi, "geometry": {"type": "Point", "coordinates": [lon, lat]},
+            "properties": {"mmsi": mmsi, "kind": "vessel", "seen": datetime.now(timezone.utc).isoformat(), **p}}
+
+
+def test_ais_snapshot_assigns_areas_and_summarises(cfg, monkeypatch):
+    from port_monitor import ais
+    calls = []
+    payload = {"type": "FeatureCollection", "attribution": {"aishub": "Open Waters AIS. AISHub"}, "features": [
+        _ais_feature(1, 25.02, 55.05, name="MSC TEST", type=71, nav_status=1, sog=0.1),      # Jebel Ali, at anchor
+        _ais_feature(2, 25.00, 55.10, name="TANKER ONE", type=80, nav_status=5, sog=0),      # Jebel Ali, moored
+        _ais_feature(3, 26.50, 56.30, name="TRANSIT", type=70, nav_status=0, sog=12.5),      # Hormuz, under way
+        _ais_feature(4, 0.0, 0.0, name="FAR AWAY", type=70)]}                                # outside every box
+
+    def get(url, params=None, headers=None, timeout=None):
+        calls.append((params, headers))
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: payload, raise_for_status=lambda: None)
+
+    monkeypatch.delenv("OPENWATERS_TOKEN", raising=False)
+    snap, credits = ais.fetch_snapshot(cfg, session=SimpleNamespace(get=get))
+    assert len(calls) == 1                                       # every box fits the 100 sq deg anonymous cap
+    params, headers = calls[0]
+    assert ("type", "70-89") in params and "Authorization" not in headers
+    assert headers["User-Agent"].startswith("port-disruption-monitor/")
+    assert set(snap["mmsi"]) == {1, 2, 3}
+    assert snap.set_index("mmsi").loc[3, "area"] == "Strait of Hormuz"
+    events = pd.DataFrame([{"port_name": "Jebel Ali", "chokepoint": None, "status": "ongoing", "severity": 4,
+                            "event_type": "closure"}])
+    summ = ais.area_summary(snap, events).set_index("area")
+    assert summ.loc["Jebel Ali", "at_anchor"] == 1 and summ.loc["Jebel Ali", "tankers"] == 1
+    assert summ.loc["Jebel Ali", "active_event"] == "S4 closure"
+    creds = {"aishub": "Open Waters AIS (https://openwaters.io/ais/). AISHub (https://www.aishub.net)",
+             "barentswatch": "Open Waters AIS (https://openwaters.io/ais/). Data delivered by BarentsWatch."}
+    snap["source"] = "aishub"
+    assert ais.credit_line(creds, snap) == "Open Waters AIS (https://openwaters.io/ais/). AISHub (https://www.aishub.net)"
+    sched = pd.DataFrame({"vessel": ["Msc Test", "Other"]})
+    assert list(ais.scheduled_in_snapshot(snap, sched)["mmsi"]) == [1]
+
+
+def test_ais_batches_respect_area_cap_and_rate_limit(cfg, monkeypatch):
+    from port_monitor import ais
+    boxes = [{"area": str(i), "bbox": (0, 0, 6, 6)} for i in range(5)]   # 36 sq deg each
+    assert [len(b) for b in ais._batches(boxes, 100)] == [2, 2, 1]
+    monkeypatch.setattr(ais.time, "sleep", lambda s: None)
+    resp = SimpleNamespace(status_code=429, headers={"Retry-After": "60"})
+    with pytest.raises(RuntimeError, match="rate limited"):
+        ais.fetch_snapshot(cfg, session=SimpleNamespace(get=lambda *a, **k: resp))
+
+
+def test_ais_in_pipeline_saved_and_in_digest(cfg, monkeypatch):
+    import port_monitor.pipeline as pl
+    from port_monitor import ais
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    cfg["weather"]["enabled"] = cfg["weather"]["cyclones"]["enabled"] = False
+    snap = pd.DataFrame([{c: None for c in ais.COLUMNS} | {
+        "snapshot_at": datetime.now(timezone.utc).isoformat(), "area": "Jebel Ali", "area_kind": "port",
+        "mmsi": 1, "name": "MSC TEST", "category": "cargo", "state": "at anchor", "lat": 25.0, "lon": 55.0}])
+    monkeypatch.setattr(ais, "fetch_snapshot", lambda c: (snap, {"udp": "Open Waters AIS (https://openwaters.io/ais/)"}))
+    monkeypatch.setattr(pl.ingest, "collect", lambda *a, **k: [])
+    stats = pl.run(cfg, use_llm=False, send_alerts=False)
+    assert stats["ais_vessels"] == 1
+    assert len(pl.Store(cfg["storage"]["sqlite_path"]).latest_ais()) == 1
+    doc = open(stats["digest"], encoding="utf-8").read()
+    assert "Vessels in monitored areas" in doc and "Open Waters AIS" in doc and "Jebel Ali" in doc

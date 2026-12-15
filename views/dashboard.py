@@ -1,4 +1,5 @@
 """Dashboard page (opened from app.py:  streamlit run app.py)"""
+import html
 import os
 import time
 from pathlib import Path
@@ -36,6 +37,9 @@ with st.sidebar:
     wcfg = cfg.get("weather", {})
     show_wx = st.toggle("Live port weather", value=wcfg.get("enabled", False))
     show_tc = st.toggle("Live tropical cyclones", value=wcfg.get("cyclones", {}).get("enabled", False))
+    acfg = cfg.get("ais", {})
+    show_ais = st.toggle("Live vessel positions (AIS)", value=acfg.get("enabled", False),
+                         help="Cargo ships and tankers around each port and chokepoint, from Open Waters AIS.")
 
 # ---------------------------------------------------------------- search progress
 STAGE_LABEL = {"collect": "Searching sources", "filter": "Pre-filtering", "classify": "Classifying",
@@ -230,7 +234,25 @@ def cyclones():
     return tc, shapes, None
 
 
+AIS_TTL = 60 * acfg.get("refresh_minutes", 15)
+AIS_RGB = {"under way": [14, 116, 144], "at anchor": [234, 88, 12], "moored": [100, 116, 139],
+           "stopped": [161, 98, 7], "aground": [190, 18, 60], "unknown": [148, 163, 184]}
+
+
+@st.cache_data(ttl=AIS_TTL, show_spinner=False)
+def ais_snapshot():
+    """(vessels, credit line, error). Each live fetch is also saved to the snapshot history."""
+    from port_monitor.ais import credit_line, fetch_snapshot
+    try:
+        snap, credits = fetch_snapshot(cfg)
+    except Exception as e:  # noqa: BLE001
+        return pd.DataFrame(), "", str(e)
+    Store(cfg["storage"]["sqlite_path"]).save_ais(snap, acfg.get("keep_days", 30))
+    return snap, credit_line(credits, snap), None
+
+
 layers = []
+ais, ais_credit, ais_err = ais_snapshot() if show_ais else (pd.DataFrame(), "", None)
 wx, wx_err = port_weather() if show_wx else (pd.DataFrame(), None)
 tc, tc_shapes, tc_err = cyclones() if show_tc else (pd.DataFrame(), [], None)
 
@@ -247,6 +269,16 @@ for shape in tc_shapes:  # cone / wind field / track below the markers
 layers.append(pdk.Layer("ScatterplotLayer", m[["lat", "lon", "color", "radius", "tip"]],
                         get_position="[lon, lat]", get_fill_color="color", get_radius="radius",
                         opacity=0.6, pickable=True))
+
+if not ais.empty:
+    a = ais.copy()
+    a["color"] = a["state"].map(AIS_RGB).apply(lambda c: c if isinstance(c, list) else AIS_RGB["unknown"])
+    a["tip"] = ("🚢 " + a["name"].replace("", "unnamed") + " · " + a["category"] + " · " + a["state"]
+                + "\n" + a["sog"].fillna(0).astype(str) + " kn · to " + a["destination"].fillna("?").astype(str)
+                + " · seen " + a["age_min"].fillna(-1).astype(int).astype(str) + " min ago")
+    layers.append(pdk.Layer("ScatterplotLayer", a[["lat", "lon", "color", "tip"]], get_position="[lon, lat]",
+                            get_fill_color="color", get_radius=1, radius_min_pixels=2.5, radius_max_pixels=2.5,
+                            pickable=True))
 
 if not wx.empty:
     w = wx.copy()
@@ -270,7 +302,7 @@ if not tc.empty:
     layers.append(pdk.Layer("TextLayer", t, get_position="[lon, lat]", get_text="name", get_size=13,
                             get_color=[127, 29, 29], get_pixel_offset=[0, 20]))
 
-def map_legend(weather: bool, cyclones: bool) -> str:
+def map_legend(weather: bool, cyclones: bool, vessels: bool = False) -> str:
     """Legend under the map: one row per layer shown."""
     def rgb(c):
         return f"rgb({c[0]},{c[1]},{c[2]})"
@@ -290,6 +322,9 @@ def map_legend(weather: bool, cyclones: bool) -> str:
                     + f"watch: wind ≥{w.get('wind_kn')} kn, waves ≥{w.get('wave_m')} m, vis &lt;{w.get('visibility_km')} km or thunderstorm"
                     + dot(WX_RGB["warning"])
                     + f"warning: wind ≥{x.get('wind_kn')} kn, waves ≥{x.get('wave_m')} m, vis &lt;{x.get('visibility_km')} km")
+    if vessels:
+        rows.append("<b>Vessels (AIS)</b> (tiny dots: cargo ships &amp; tankers)"
+                    + "".join(dot(AIS_RGB[k], 6) + k for k in ("under way", "at anchor", "moored", "stopped")))
     if cyclones:
         rows.append("<b>Tropical cyclones</b> (GDACS alert)"
                     + "".join(dot(TC_RGB[k], 12, "#000") + k for k in ("Green", "Orange", "Red"))
@@ -298,16 +333,19 @@ def map_legend(weather: bool, cyclones: bool) -> str:
                     + '<span style="display:inline-block;width:14px;height:10px;background:rgba(239,68,68,.15);'
                       'border:1px solid rgba(239,68,68,.5);vertical-align:middle;margin:0 3px 0 10px"></span>forecast cone')
     return ('<div style="font-size:12px;line-height:1.9;color:#374151">'
-            + "<br>".join(rows) + '<br><span style="color:#6b7280">Weather: Open-Meteo · cyclones: GDACS</span></div>')
+            + "<br>".join(rows) + '<br><span style="color:#6b7280">Weather: Open-Meteo · cyclones: GDACS'
+            + (f" · AIS: {html.escape(ais_credit)}" if vessels and ais_credit else "") + "</span></div>")
 
 
 _, map_col, _ = st.columns([1, 3, 1])
 with map_col:
     st.pydeck_chart(pdk.Deck(map_style=None, initial_view_state=view_state, layers=layers,
                              tooltip={"text": "{tip}"}), height=300)
-    st.markdown(map_legend(show_wx, show_tc), unsafe_allow_html=True)
+    st.markdown(map_legend(show_wx, show_tc, show_ais and not ais.empty), unsafe_allow_html=True)
     if show_wx and wx_err:
         st.caption(f"⚠️ Port weather unavailable: {wx_err}")
+    if show_ais and ais_err:
+        st.caption(f"⚠️ Vessel positions unavailable: {ais_err}")
 
 if show_tc:
     radius = wcfg.get("cyclones", {}).get("alert_radius_km", 1000)
@@ -333,6 +371,24 @@ if show_wx and not wx.empty:
         st.dataframe(wx.sort_values("risk", key=lambda s: s.map(order))[
                          ["risk", "emoji", "name", "conditions", "temp_c", "wind_kn", "gust_kn", "wind_dir", "wave_m",
                           "visibility_km", "observed"]],
+                     hide_index=True, width="stretch")
+
+if show_ais and not ais.empty:
+    from port_monitor.ais import area_summary, scheduled_in_snapshot
+    summ = area_summary(ais, view)
+    with st.expander(f"🚢 Vessels in monitored areas now — {len(ais)} cargo ships & tankers, "
+                     f"{int(summ['at_anchor'].sum())} at anchor"):
+        st.caption("At-anchor counts off a port are a congestion signal. Snapshot taken "
+                   f"{pd.to_datetime(ais['snapshot_at'].iloc[0]):%d %b %H:%M} UTC, refreshed every "
+                   f"{AIS_TTL // 60} min. Coverage has gaps (no receivers in parts of the Red Sea and Gulf). "
+                   f"Source: {ais_credit}. Not for navigation.")
+        st.dataframe(summ, hide_index=True, width="stretch")
+        ours = scheduled_in_snapshot(ais, schedule)
+        if not ours.empty:
+            st.markdown("**Scheduled vessels seen:** " + ", ".join(
+                f"{r.name} @ {r.area} ({r.state})" for r in ours.itertuples()))
+        st.dataframe(ais[["area", "name", "category", "state", "sog", "destination", "eta", "draught", "flag",
+                          "age_min", "mmsi", "imo"]].sort_values(["area", "state"]),
                      hide_index=True, width="stretch")
 
 # ---------------------------------------------------------------- tables

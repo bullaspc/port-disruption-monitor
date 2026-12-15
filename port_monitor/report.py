@@ -64,7 +64,7 @@ def executive_summary(events: pd.DataFrame, impacted: pd.DataFrame, model: str,
 def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out_dir: str,
                  cyclones: pd.DataFrame | None = None, cyclone_calls: pd.DataFrame | None = None,
                  cyclone_note: str = "", weather: pd.DataFrame | None = None,
-                 weather_calls: pd.DataFrame | None = None, weather_note: str = "") -> Path:
+                 weather_calls: pd.DataFrame | None = None, weather_note: str = "", ais: dict | None = None) -> Path:
     """cyclones=None leaves the cyclone section out (e.g. offline demo); cyclone_note explains a gap."""
     leaders = events.drop_duplicates("cluster_id")
     now = datetime.now(timezone.utc)
@@ -86,6 +86,7 @@ def build_digest(events: pd.DataFrame, impacted: pd.DataFrame, summary: str, out
 
     tc_html = _cyclone_section(cyclones, cyclone_calls, cyclone_note)
     wx_html = _weather_section(weather, weather_calls, weather_note)
+    ais_html = _ais_section(ais)
 
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>Port disruption digest {now:%Y-%m-%d}</title><style>
@@ -103,10 +104,34 @@ small{{color:#4b5563}}</style></head><body>
 <table><tr><th>Sev</th><th>Location</th><th>Type</th><th>Status</th><th>Event</th><th>Published (UTC)</th></tr>{ev_rows}</table>
 <h2>Exposed vessel calls</h2>
 <table><tr><th>Sev</th><th>Vessel</th><th>Voyage</th><th>Port</th><th>ETA</th><th>Exposure</th></tr>{imp_rows}</table>
+{ais_html}
 <p><small>Generated {now:%Y-%m-%d %H:%M} UTC by port-disruption-monitor.</small></p></body></html>"""
     path = Path(out_dir) / f"digest_{now:%Y%m%d}.html"
     path.write_text(doc, encoding="utf-8")
     return path
+
+
+def _ais_section(ais: dict | None) -> str:
+    """Cargo ships / tankers per monitored area from the AIS snapshot. Credit line is required by Open Waters."""
+    if ais is None:
+        return ""
+    head = "<h2>&#128674; Vessels in monitored areas now (AIS)</h2>"
+    if ais.get("note"):
+        return head + f"<p><small>{html.escape(ais['note'])}</small></p>"
+    s = ais["summary"]
+    if s.empty:
+        body = "<p>No cargo ships or tankers reported in the monitored areas (AIS coverage may have gaps).</p>"
+    else:
+        body = ("<table><tr><th>Area</th><th>Vessels</th><th>Cargo</th><th>Tankers</th><th>Under way</th>"
+                "<th>At anchor</th><th>Moored</th><th>Active disruption</th></tr>" + "".join(
+                    f"<tr><td>{html.escape(r.area)}</td><td>{r.vessels}</td><td>{r.cargo}</td><td>{r.tankers}</td>"
+                    f"<td>{r.under_way}</td><td><b>{r.at_anchor}</b></td><td>{r.moored}</td>"
+                    f"<td>{html.escape(r.active_event)}</td></tr>" for r in s.itertuples()) + "</table>")
+    ours = ais.get("ours")
+    if ours is not None and not ours.empty:
+        body += ("<p><b>Scheduled vessels seen:</b> " + html.escape(", ".join(
+            f"{r.name} @ {r.area} ({r.state})" for r in ours.itertuples())) + "</p>")
+    return head + body + f"<p><small>AIS: {html.escape(ais['credit'])}. Not for navigation.</small></p>"
 
 
 def _cyclone_section(cyclones, calls, note: str) -> str:
