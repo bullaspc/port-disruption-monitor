@@ -180,12 +180,38 @@ def area_summary(snap: pd.DataFrame, events: pd.DataFrame | None = None) -> pd.D
     return out.sort_values(["active_event", "at_anchor", "vessels"], ascending=[False, False, False])[cols]
 
 
+def valid_imo(x) -> int | None:
+    """IMO number as int if it is 7 digits with a correct check digit, else None.
+    Accepts 9241061, '9241061', 'IMO 9241061', 9241061.0 (pandas float columns)."""
+    if x is None or (isinstance(x, float) and pd.isna(x)):
+        return None
+    s = str(x).strip().upper().removeprefix("IMO").strip()
+    s = s[:-2] if s.endswith(".0") else s
+    if not (s.isdigit() and len(s) == 7):
+        return None
+    d = [int(c) for c in s]
+    return int(s) if sum(v * w for v, w in zip(d[:6], range(7, 1, -1))) % 10 == d[6] else None
+
+
 def scheduled_in_snapshot(snap: pd.DataFrame, schedule: pd.DataFrame) -> pd.DataFrame:
-    """Vessels from our schedule seen in a monitored area (matched by name, case-insensitive)."""
+    """Vessels from our schedule seen in a monitored area, matched by IMO number (schedule column `imo`).
+    Schedule rows without a valid IMO are not matched. Adds `scheduled_as` (the schedule's vessel name)."""
     if snap is None or snap.empty or schedule is None or schedule.empty:
         return pd.DataFrame()
-    names = {str(v).strip().upper() for v in schedule["vessel"].dropna()}
-    return snap[snap["name"].str.upper().isin(names)]
+    if "imo" not in schedule.columns:
+        log.info("Schedule has no imo column: scheduled vessels are not matched to AIS")
+        return pd.DataFrame()
+    ours = {}
+    for vessel, imo in zip(schedule["vessel"], schedule["imo"]):
+        if (n := valid_imo(imo)) is not None:
+            ours.setdefault(n, str(vessel))
+    missing = schedule.loc[[valid_imo(i) is None for i in schedule["imo"]], "vessel"].dropna().unique()
+    if len(missing):
+        log.info("No valid IMO in the schedule for %d vessel(s): %s", len(missing), ", ".join(map(str, missing[:10])))
+    imos = snap["imo"].map(valid_imo)
+    hits = snap[imos.isin(ours.keys())].copy()
+    hits["scheduled_as"] = imos[hits.index].map(ours)
+    return hits
 
 
 OW_CREDIT = "Open Waters AIS (https://openwaters.io/ais/)"

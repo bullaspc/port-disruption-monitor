@@ -8,7 +8,8 @@ import pandas as pd
 
 def load_schedule(path: str) -> pd.DataFrame:
     """CSV columns: vessel, voyage, service, port_unlocode, port_name, eta | eta_offset_days,
-    transits (semicolon list of chokepoints passed on the leg into this port)."""
+    transits (semicolon list of chokepoints passed on the leg into this port), and optionally imo
+    (7-digit IMO number, used to find the vessel in the AIS snapshot)."""
     df = pd.read_csv(path)
     if "eta" in df.columns:
         df["eta"] = pd.to_datetime(df["eta"], utc=True)

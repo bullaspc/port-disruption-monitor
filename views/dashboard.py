@@ -384,9 +384,11 @@ if show_ais and not ais.empty:
                    f"Source: {ais_credit}. Not for navigation.")
         st.dataframe(summ, hide_index=True, width="stretch")
         ours = scheduled_in_snapshot(ais, schedule)
-        if not ours.empty:
+        if "imo" not in schedule.columns:
+            st.caption("Add an `imo` column to the vessel schedule to spot your vessels in this snapshot.")
+        elif not ours.empty:
             st.markdown("**Scheduled vessels seen:** " + ", ".join(
-                f"{r.name} @ {r.area} ({r.state})" for r in ours.itertuples()))
+                f"{r.scheduled_as} (IMO {r.imo}) @ {r.area} ({r.state})" for r in ours.itertuples()))
         st.dataframe(ais[["area", "name", "category", "state", "sog", "destination", "eta", "draught", "flag",
                           "age_min", "mmsi", "imo"]].sort_values(["area", "state"]),
                      hide_index=True, width="stretch")

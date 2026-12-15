@@ -596,7 +596,7 @@ def test_ais_snapshot_assigns_areas_and_summarises(cfg, monkeypatch):
     from port_monitor import ais
     calls = []
     payload = {"type": "FeatureCollection", "attribution": {"aishub": "Open Waters AIS. AISHub"}, "features": [
-        _ais_feature(1, 25.02, 55.05, name="MSC TEST", type=71, nav_status=1, sog=0.1),      # Jebel Ali, at anchor
+        _ais_feature(1, 25.02, 55.05, name="MSC TEST", type=71, nav_status=1, sog=0.1, imo=9241061),      # Jebel Ali, at anchor
         _ais_feature(2, 25.00, 55.10, name="TANKER ONE", type=80, nav_status=5, sog=0),      # Jebel Ali, moored
         _ais_feature(3, 26.50, 56.30, name="TRANSIT", type=70, nav_status=0, sog=12.5),      # Hormuz, under way
         _ais_feature(4, 0.0, 0.0, name="FAR AWAY", type=70)]}                                # outside every box
@@ -622,8 +622,12 @@ def test_ais_snapshot_assigns_areas_and_summarises(cfg, monkeypatch):
              "barentswatch": "Open Waters AIS (https://openwaters.io/ais/). Data delivered by BarentsWatch."}
     snap["source"] = "aishub"
     assert ais.credit_line(creds, snap) == "Open Waters AIS (https://openwaters.io/ais/). AISHub (https://www.aishub.net)"
-    sched = pd.DataFrame({"vessel": ["Msc Test", "Other"]})
-    assert list(ais.scheduled_in_snapshot(snap, sched)["mmsi"]) == [1]
+    # matched by IMO, not name: the schedule calls it something else, and a same-named ship is ignored
+    sched = pd.DataFrame({"vessel": ["OUR SHIP", "TANKER ONE", "BAD"], "imo": ["IMO 9241061", None, 9241062]})
+    hit = ais.scheduled_in_snapshot(snap, sched)
+    assert list(hit["mmsi"]) == [1] and list(hit["scheduled_as"]) == ["OUR SHIP"]
+    assert ais.scheduled_in_snapshot(snap, pd.DataFrame({"vessel": ["TANKER ONE"]})).empty   # no imo column
+    assert ais.valid_imo(9241061.0) == 9241061 and ais.valid_imo("9241062") is None and ais.valid_imo("123") is None
 
 
 def test_ais_batches_respect_area_cap_and_rate_limit(cfg, monkeypatch):

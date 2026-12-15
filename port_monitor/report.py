@@ -130,7 +130,7 @@ def _ais_section(ais: dict | None) -> str:
     ours = ais.get("ours")
     if ours is not None and not ours.empty:
         body += ("<p><b>Scheduled vessels seen:</b> " + html.escape(", ".join(
-            f"{r.name} @ {r.area} ({r.state})" for r in ours.itertuples())) + "</p>")
+            f"{r.scheduled_as} (IMO {r.imo}) @ {r.area} ({r.state})" for r in ours.itertuples())) + "</p>")
     return head + body + f"<p><small>AIS: {html.escape(ais['credit'])}. Not for navigation.</small></p>"
 
 
