@@ -452,12 +452,17 @@ def full_height(n_rows: int) -> int:
     return (n_rows + 1) * 35 + 3
 
 
+def sev_label(df: pd.DataFrame) -> pd.DataFrame:
+    """Severity as text ("S4"): it is an ordinal label, and a NumberColumn lets viewers reformat it as currency."""
+    return df.assign(severity="S" + df["severity"].astype(int).astype(str))
+
+
 st.subheader("Events")
 st.dataframe(
-    leaders.assign(location=leaders["port_name"].fillna(leaders["chokepoint"]))[
+    sev_label(leaders).assign(location=leaders["port_name"].fillna(leaders["chokepoint"]))[
         ["severity", "location", "event_type", "status", "title", "operational_impact", "published", "url"]],
     column_config={"url": st.column_config.LinkColumn("source", display_text="open"),
-                   "severity": st.column_config.NumberColumn(format="S%d", width="small"),
+                   "severity": st.column_config.TextColumn(width="small"),
                    "title": st.column_config.TextColumn(width="medium"),
                    "operational_impact": st.column_config.TextColumn(width="medium"),
                    "published": st.column_config.DatetimeColumn(format="DD MMM HH:mm")},
@@ -467,15 +472,15 @@ st.subheader("Exposed vessel calls")
 if impacted.empty:
     st.write("No scheduled calls exposed.")
 else:
-    st.dataframe(impacted[["severity", "vessel", "voyage", "port_name", "eta", "exposure"]],
+    st.dataframe(sev_label(impacted)[["severity", "vessel", "voyage", "port_name", "eta", "exposure"]],
                  column_config={"eta": st.column_config.DatetimeColumn(format="DD MMM"),
-                                "severity": st.column_config.NumberColumn(format="S%d")},
+                                "severity": st.column_config.TextColumn(width="small")},
                  hide_index=True, width="stretch", height=full_height(len(impacted)))
 
 with st.expander("All items incl. duplicates (audit trail)"):
     cols = ["cluster_id", "dedupe_decision", "dedupe_reason", "related_cluster", "closed_by", "uid", "source", "title",
             "severity", "confidence", "classifier", "article_type"]
-    st.dataframe(view[[c for c in cols if c in view.columns]].sort_values("cluster_id"),
+    st.dataframe(sev_label(view)[[c for c in cols if c in view.columns]].sort_values("cluster_id"),
                  hide_index=True, width="stretch")
 
 show_sources()
