@@ -1,7 +1,9 @@
-"""Sources admin: switch news sources on/off and add, edit or remove feeds, outlets and queries.
+"""Admin: switch news sources on/off and add, edit or remove feeds, outlets and queries; choose the
+monitored ports and chokepoints and add or edit ports.
 
-Saved to output/sources_admin.json and applied over config.yaml by load_config(), so both the
-dashboard and the scheduled `python run.py` use it. Demo mode always uses the offline sample articles.
+Saved to output/sources_admin.json and output/ports_admin.json and applied over config.yaml by
+load_config(), so both the dashboard and the scheduled `python run.py` use them. Demo mode always uses
+the offline sample articles.
 """
 import hmac
 import os
@@ -12,13 +14,14 @@ import pandas as pd
 import streamlit as st
 import yaml
 
-from port_monitor.config import apply_sources_overlay, load_config, reset_sources, save_sources, sources_path
+from port_monitor.config import (apply_sources_overlay, load_config, ports_path, reset_ports, reset_sources, save_ports,
+                                 save_sources, sources_path)
 from port_monitor.ingest import fetch_rss, gdelt_file_urls, gdelt_mode, gdelt_requests, rss_feeds
 
 EDITORS = ("ed_rss", "ed_sites", "ed_queries")  # data_editor keys, cleared after save/reset
 SCOPES = {"outlets + open web": "queries", "open web only": "open_web_queries"}
 
-st.title("⚙️ Sources admin")
+st.title("⚙️ Admin")
 
 # ---------------------------------------------------------------- access
 password = os.getenv("ADMIN_PASSWORD", "")
@@ -218,3 +221,122 @@ if st.button("🔌 Test enabled feeds", disabled=not feeds):
     bar.progress(1.0, text=f"{ok}/{len(log)} feeds answered")
     st.dataframe(pd.DataFrame(log)[["name", "status", "items", "url"]],
                  column_config={"url": st.column_config.LinkColumn("url")}, hide_index=True, width="stretch")
+
+
+# ================================================================ ports
+st.divider()
+st.header("⚓ Ports & chokepoints")
+PORT_KEYS = ("ed_ports", "ms_ports", "ms_chokes", "_port_opts")
+PORT_COLS = ["unlocode", "name", "country", "lat", "lon", "aliases"]
+ports_saved_at = cfg.get("_ports_saved_at")
+st.caption(
+    (f"Using the list saved here on {pd.Timestamp(ports_saved_at):%d %b %Y %H:%M} UTC." if ports_saved_at
+     else "Using the ports in config.yaml.")
+    + " Only the selected ports and chokepoints are matched in the news, shown on the map, checked for weather and "
+      "AIS, and alerted on. Events already stored for a port switched off stay in the history.")
+pick_box = st.container()
+
+all_ports = cfg["_ports_all"]
+on_codes = {p["unlocode"] for p in cfg["ports"]}
+with st.expander("Add or edit ports"):
+    st.caption("UN/LOCODE (5 letters, e.g. AEJEA), position in decimal degrees, aliases comma-separated: "
+               "names the news may use for the port. A new port is monitored once added.")
+    ports_df = pd.DataFrame([{**{k: p.get(k) for k in PORT_COLS}, "aliases": ", ".join(p.get("aliases") or [])}
+                             for p in all_ports], columns=PORT_COLS)
+    ports_ed = st.data_editor(
+        ports_df, key="ed_ports", num_rows="dynamic", hide_index=True, width="stretch",
+        column_config={"unlocode": st.column_config.TextColumn("UN/LOCODE", required=True, max_chars=5),
+                       "name": st.column_config.TextColumn(required=True),
+                       "country": st.column_config.TextColumn(required=True),
+                       "lat": st.column_config.NumberColumn(min_value=-90, max_value=90, format="%.3f", required=True),
+                       "lon": st.column_config.NumberColumn(min_value=-180, max_value=180, format="%.3f",
+                                                            required=True),
+                       "aliases": st.column_config.TextColumn(width="large")})
+
+# validate the table: only valid rows become selectable
+port_errors: list[str] = []
+edited: dict[str, dict] = {}
+originals = {p["unlocode"]: p for p in all_ports}
+for i, r in enumerate(ports_ed.to_dict("records"), 1):
+    vals = {k: _s(r.get(k)) for k in PORT_COLS}
+    if not any(vals.values()):
+        continue
+    code = vals["unlocode"].upper().replace(" ", "")
+    missing = [k for k in ("unlocode", "name", "country", "lat", "lon") if not vals[k]]
+    if missing:
+        port_errors.append(f"Ports, row {i}: {', '.join(missing)} required.")
+        continue
+    if not re.match(r"^[A-Z]{2}[A-Z2-9]{3}$", code):
+        port_errors.append(f"Ports, row {i}: '{vals['unlocode']}' is not a UN/LOCODE like AEJEA.")
+        continue
+    if code in edited:
+        port_errors.append(f"Ports: {code} is listed twice.")
+        continue
+    lat, lon = float(r["lat"]), float(r["lon"])
+    aliases = [a.strip() for a in vals["aliases"].split(",") if a.strip()]
+    base = {k: v for k, v in originals.get(code, {}).items() if k != "enabled"}   # keeps extra keys, e.g. ais_box_deg
+    edited[code] = {**base, "unlocode": code, "name": vals["name"], "country": vals["country"],
+                    "lat": round(lat, 4), "lon": round(lon, 4), "aliases": aliases}
+
+# keep the selection across reruns; ports added in the table come in selected
+opts = list(edited)
+prev = st.session_state.get("_port_opts")
+if "ms_ports" not in st.session_state:
+    st.session_state.ms_ports = [c for c in opts if c in on_codes]
+elif prev is not None:
+    st.session_state.ms_ports = ([c for c in st.session_state.ms_ports if c in edited]
+                                 + [c for c in opts if c not in prev and c not in st.session_state.ms_ports])
+st.session_state._port_opts = opts
+choke_names = [c["name"] for c in cfg["_chokepoints_all"]]
+if "ms_chokes" not in st.session_state:
+    st.session_state.ms_chokes = [c["name"] for c in cfg["chokepoints"]]
+
+with pick_box:
+    pc = st.columns([3, 2])
+    sel_ports = pc[0].multiselect(
+        f"Monitored ports ({len(st.session_state.ms_ports)} of {len(opts)})", opts, key="ms_ports",
+        format_func=lambda c: f"{edited[c]['name']} · {edited[c]['country']} ({c})",
+        placeholder="No ports: only chokepoints are monitored")
+    sel_chokes = pc[1].multiselect("Monitored chokepoints", choke_names, key="ms_chokes", placeholder="None")
+    qc = st.columns(4)
+    qc[0].button("Select all ports", width="stretch", on_click=lambda: st.session_state.update(ms_ports=opts))
+    qc[1].button("Clear ports", width="stretch", on_click=lambda: st.session_state.update(ms_ports=[]))
+
+new_ports = [{**p, **({} if c in sel_ports else {"enabled": False})} for c, p in edited.items()]
+chokes_off = [n for n in choke_names if n not in sel_chokes]
+cur_ports = [{**{k: v for k, v in p.items() if k != "enabled"}, **({} if p["unlocode"] in on_codes else {"enabled": False})}
+             for p in all_ports]
+cur_chokes_off = [n for n in choke_names if n not in {c["name"] for c in cfg["chokepoints"]}]
+ports_changed = new_ports != cur_ports or chokes_off != cur_chokes_off
+
+for e in port_errors:
+    st.error(e)
+if not sel_ports and not sel_chokes:
+    st.warning("Nothing selected: no news will match and the map will be empty.")
+if ports_changed and not port_errors:
+    st.info("Unsaved changes to ports.")
+
+pb = st.columns([1, 1, 1, 2])
+if pb[0].button("💾 Save ports", type="primary", disabled=bool(port_errors) or not ports_changed, width="stretch"):
+    save_ports(cfg, new_ports, chokes_off)
+    for k in PORT_KEYS:
+        st.session_state.pop(k, None)
+    st.session_state.admin_msg = "Ports saved. The dashboard and the next search use them."
+    st.rerun()
+if pb[1].button("↩ Reset to config.yaml", key="reset_ports", disabled=not ports_saved_at, width="stretch",
+                help="Delete the saved port list and use the ports and chokepoints in config.yaml."):
+    reset_ports(cfg)
+    for k in PORT_KEYS:
+        st.session_state.pop(k, None)
+    st.session_state.admin_msg = "Ports reset to the config.yaml defaults."
+    st.rerun()
+yaml_ports = [p for p in new_ports if p.get("enabled", True)]
+pb[2].download_button("⬇ Download YAML", key="dl_ports", width="stretch", file_name="ports.yaml", mime="text/yaml",
+                      data=yaml.safe_dump({"ports": yaml_ports,
+                                           "chokepoints": [c for c in cfg["_chokepoints_all"] if c["name"] in sel_chokes]},
+                                          sort_keys=False, allow_unicode=True, width=10_000),
+                      help="The selected ports and chokepoints: replace the ports: and chokepoints: blocks in "
+                           "config.yaml with this to make them permanent.")
+shown = ports_path(cfg)
+shown = shown.relative_to(cfg["_root"]) if shown.is_relative_to(cfg["_root"]) else shown
+st.caption(f"Saved to `{shown}` on this server (lost on a Streamlit Community Cloud restart, like the sources).")

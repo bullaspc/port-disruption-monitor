@@ -655,3 +655,28 @@ def test_ais_in_pipeline_saved_and_in_digest(cfg, monkeypatch):
     assert len(pl.Store(cfg["storage"]["sqlite_path"]).latest_ais()) == 1
     doc = open(stats["digest"], encoding="utf-8").read()
     assert "Vessels in monitored areas" in doc and "Open Waters AIS" in doc and "Jebel Ali" in doc
+
+
+def test_admin_ports_saved_filtered_and_reset(tmp_path):
+    import yaml
+    from port_monitor.config import ROOT, port_lookup, reset_ports, save_ports
+    raw = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    raw["storage"]["sqlite_path"] = str(tmp_path / "x.db")
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    base = load_config(path)
+    assert base["ports"] == raw["ports"] and "_ports_saved_at" not in base
+
+    ports = [{**raw["ports"][0], "enabled": False}, *raw["ports"][1:3],
+             {"unlocode": "EGSOK", "name": "Sokhna", "country": "Egypt", "lat": 29.6, "lon": 32.35, "aliases": []}]
+    save_ports(base, ports, [raw["chokepoints"][0]["name"]])
+    c = load_config(path)
+    assert [p["unlocode"] for p in c["ports"]] == [p["unlocode"] for p in ports[1:]]
+    assert raw["chokepoints"][0]["name"] not in {x["name"] for x in c["chokepoints"]}
+    assert len(c["chokepoints"]) == len(raw["chokepoints"]) - 1
+    assert raw["ports"][0]["unlocode"] in port_lookup(c)          # switched-off port still resolves old events
+    assert c["_ports_saved_at"]
+    assert load_config(path, use_overrides=False)["ports"] == raw["ports"]
+
+    reset_ports(c)
+    assert load_config(path)["ports"] == raw["ports"]

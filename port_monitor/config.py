@@ -10,6 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES_FILE = "sources_admin.json"   # written by the dashboard's Sources admin page, next to the DB
+PORTS_FILE = "ports_admin.json"       # monitored ports/chokepoints, written by the same page
 log = logging.getLogger(__name__)
 
 try:  # optional .env support
@@ -32,6 +33,16 @@ def load_config(path: str | Path | None = None, use_overrides: bool = True) -> d
         cfg["sources"] = apply_sources_overlay(cfg["sources"], saved["sources"])
         cfg["_sources_saved_at"] = saved.get("saved_at")
         log.info("Sources: admin settings from %s", sources_path(cfg))
+    cfg["_ports_all"], cfg["_chokepoints_all"] = cfg["ports"], cfg["chokepoints"]
+    saved_ports = _read_json(ports_path(cfg)) if use_overrides else None
+    if saved_ports:
+        if saved_ports.get("ports"):
+            cfg["_ports_all"] = saved_ports["ports"]
+        off = set(saved_ports.get("chokepoints_off") or [])
+        cfg["ports"] = [p for p in cfg["_ports_all"] if p.get("enabled", True)]
+        cfg["chokepoints"] = [c for c in cfg["_chokepoints_all"] if c["name"] not in off]
+        cfg["_ports_saved_at"] = saved_ports.get("saved_at")
+        log.info("Ports: admin settings from %s", ports_path(cfg))
     return cfg
 
 
@@ -53,7 +64,10 @@ def apply_sources_overlay(sources: dict, overlay: dict) -> dict:
 
 
 def load_saved_sources(cfg: dict) -> dict | None:
-    p = sources_path(cfg)
+    return _read_json(sources_path(cfg))
+
+
+def _read_json(p: Path) -> dict | None:
     if not p.exists():
         return None
     try:
@@ -75,9 +89,29 @@ def reset_sources(cfg: dict) -> None:
     sources_path(cfg).unlink(missing_ok=True)
 
 
+# ---------------------------------------------------------------- Ports admin overrides
+def ports_path(cfg: dict) -> Path:
+    return Path(cfg["storage"]["sqlite_path"]).parent / PORTS_FILE
+
+
+def save_ports(cfg: dict, ports: list[dict], chokepoints_off: list[str]) -> Path:
+    """ports: the full gazetteer, switched-off ones with enabled: false (kept so they can be turned back on)."""
+    p = ports_path(cfg)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    body = {"saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "ports": ports, "chokepoints_off": sorted(chokepoints_off)}
+    p.write_text(json.dumps(body, indent=2), encoding="utf-8")
+    return p
+
+
+def reset_ports(cfg: dict) -> None:
+    ports_path(cfg).unlink(missing_ok=True)
+
+
 def port_lookup(cfg: dict) -> dict[str, dict]:
-    return {p["unlocode"]: p for p in cfg["ports"]}
+    """Every known port, switched-off ones included, so events stored earlier still resolve."""
+    return {p["unlocode"]: p for p in cfg.get("_ports_all", cfg["ports"])}
 
 
 def chokepoint_lookup(cfg: dict) -> dict[str, dict]:
-    return {c["name"]: c for c in cfg["chokepoints"]}
+    return {c["name"]: c for c in cfg.get("_chokepoints_all", cfg["chokepoints"])}
