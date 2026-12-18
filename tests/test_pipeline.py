@@ -680,3 +680,120 @@ def test_admin_ports_saved_filtered_and_reset(tmp_path):
 
     reset_ports(c)
     assert load_config(path)["ports"] == raw["ports"]
+
+
+# ---------------------------------------------------------------- vessel tracking (Open Waters)
+def _track_feature(mmsi=636000001):
+    t0 = datetime(2026, 12, 17, 6, tzinfo=timezone.utc)
+    return {"type": "Feature", "id": mmsi,
+            "attribution": {"udp": "Open Waters AIS (https://openwaters.io/ais/)"},
+            "geometry": {"type": "LineString", "coordinates": [[56.30, 26.50], [56.00, 26.00], [55.50, 25.45],
+                                                               [55.06, 25.02], [55.07, 25.01]]},
+            "properties": {"mmsi": mmsi, "times": [(t0 + pd.Timedelta(hours=h)).isoformat() for h in (0, 2, 4, 6, 9)],
+                           "sog": [12.5, 12.0, 11.0, 0.2, None], "cog": [250, 245, 240, None, None],
+                           "heading": [251, 246, 241, None, None], "nav_status": [0, 0, 0, 1, None],
+                           "breaks": [2], "interval": 900, "points": 5, "truncated": False}}
+
+
+def _fake_ais_api(calls, track=None, status=200, hdrs=None):
+    """requests stand-in: search (?q=), details (/{mmsi}) and track (/{mmsi}/track)."""
+    def get(url, params=None, headers=None, timeout=None):
+        calls.append((url, params, headers))
+        if url.endswith("/track"):
+            body = track or _track_feature()
+        elif url.endswith("/vessels"):
+            body = {"type": "FeatureCollection", "attribution": {}, "features": [
+                _ais_feature(636000001, 25.01, 55.07, name="DEMO TRACKER ", type=71, imo=9241061, nav_status=1),
+                _ais_feature(636000002, 1.2, 104.0, name="DEMO TRACKER II", type=80, imo=9987304, sog=14)]}
+        else:
+            body = {**_ais_feature(636000001, 25.01, 55.07, name="DEMO TRACKER", type=71, imo=9241061, nav_status=1,
+                                   particulars={"year_built": 2010, "registry": "Liberia"},
+                                   provenance={"year_built": "wikidata"},
+                                   sources={"wikidata": {"credit": "Wikidata", "license": "CC0-1.0"}}),
+                    "attribution": {"udp": "Open Waters AIS (https://openwaters.io/ais/)"}}
+        return SimpleNamespace(status_code=status, headers=hdrs or {}, json=lambda: body, text="")
+    return SimpleNamespace(get=get)
+
+
+def test_tracking_search_details_track_and_passes(cfg):
+    from port_monitor import tracking
+    calls = []
+    api = _fake_ais_api(calls)
+    hits, _ = tracking.search_vessels(cfg, " demo tracker ", around=(23, 45), session=api)
+    assert calls[-1][1] == {"q": "demo tracker", "kind": "vessel", "around": "23.0000,45.0000"}
+    assert calls[-1][2]["User-Agent"].startswith("port-disruption-monitor/")
+    assert list(hits["name"]) == ["DEMO TRACKER", "DEMO TRACKER II"]
+    assert list(hits["type_label"]) == ["cargo", "tanker"] and hits["state"].iloc[0] == "at anchor"
+    assert list(tracking.match_imo(hits, "IMO 9241061")["mmsi"]) == [636000001]   # same name, other IMO: dropped
+    with pytest.raises(ValueError):
+        tracking.search_vessels(cfg, "x", session=api)
+
+    det, credits = tracking.vessel_details(cfg, 636000001, session=api)
+    assert calls[-1][0].endswith("/v1/vessels/636000001") and det["particulars"]["registry"] == "Liberia"
+    assert "udp" in credits
+    tracking.vessel_details(cfg, "2573104", session=api)                    # coast station: keeps 9 digits
+    assert calls[-1][0].endswith("/v1/vessels/002573104")
+
+    start = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    tr, meta, _ = tracking.vessel_track(cfg, 636000001, start, interval="15m", session=api)
+    assert calls[-1][1] == {"from": "2026-12-11T00:00:00Z", "interval": "15m"}
+    assert len(tr) == 5 and list(tr["segment"]) == [0, 0, 1, 1, 1] and meta["interval"] == 900
+    assert list(tr["state"]) == ["under way", "under way", "under way", "at anchor", "unknown"]
+
+    passes = tracking.areas_on_track(tr, cfg)
+    assert list(passes["area"]) == ["Strait of Hormuz", "Jebel Ali"]
+    jea = passes.set_index("area").loc["Jebel Ali"]
+    assert jea["positions"] == 2 and jea["hours"] == 3.0 and bool(jea["stopped"]) and jea["min_sog"] == 0.2
+    assert not passes.set_index("area").loc["Strait of Hormuz", "stopped"]
+
+    gpx = tracking.track_gpx(tr, "DEMO <TRACKER>", "Open Waters AIS (https://openwaters.io/ais/)")
+    assert gpx.count("<trkseg>") == 2 and gpx.count("<trkpt") == 5 and "DEMO &lt;TRACKER&gt;" in gpx
+    lat, lon, zoom = tracking.fit_view(tr["lat"], tr["lon"])
+    assert 25 < lat < 26 and 55 < lon < 57 and 5 < zoom < 11
+    assert tracking.fit_view([], []) == (23.0, 45.0, 3.0)
+
+
+def test_tracking_refusals(cfg):
+    from port_monitor import tracking
+    with pytest.raises(tracking.AISError, match="try again in 60 s"):
+        tracking.vessel_track(cfg, 636000001, datetime.now(timezone.utc),
+                              session=_fake_ais_api([], status=429, hdrs={"Retry-After": "60"}))
+    det, credits = tracking.vessel_details(cfg, 636000009, session=_fake_ais_api([], status=404))
+    assert det is None and credits == {}
+    with pytest.raises(ValueError):
+        tracking.vessel_details(cfg, "12345678901")
+
+
+def test_active_events_label_most_severe_unresolved():
+    from port_monitor.ais import active_events
+    ev = pd.DataFrame([
+        {"port_name": "Jebel Ali", "chokepoint": None, "status": "ongoing", "severity": 3, "event_type": "congestion"},
+        {"port_name": "Jebel Ali", "chokepoint": None, "status": "ongoing", "severity": 4, "event_type": "port_closure"},
+        {"port_name": None, "chokepoint": "Bab el-Mandeb", "status": "resolved", "severity": 5, "event_type": "attack"}])
+    assert active_events(ev) == {("port", "Jebel Ali"): "S4 port closure"}
+    assert active_events(None) == {}
+
+
+def test_vessels_page_renders(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import streamlit as st
+    from port_monitor import tracking
+    st.cache_data.clear()
+    at = AppTest.from_file("../views/vessels.py", default_timeout=30).run()    # nothing picked: no API call
+    assert not at.exception
+    assert at.radio[0].options == ["Name or MMSI", "In a monitored area now", "From my schedule"]
+    at.radio[0].set_value("From my schedule").run()                            # demo schedule has no imo column
+    assert not at.exception and "imo" in at.info[0].value
+    at.radio[0].set_value("In a monitored area now").run()
+    assert not at.exception
+
+    calls = []
+    monkeypatch.setattr(tracking, "requests", _fake_ais_api(calls))
+    at = AppTest.from_file("../views/vessels.py", default_timeout=30)
+    at.query_params["mmsi"] = "636000001"                                      # deep link to a vessel
+    at.run()
+    assert not at.exception
+    assert any("DEMO TRACKER" in s.value for s in at.subheader)
+    assert [m.value for m in at.metric][:2] == ["at anchor", "–"]
+    assert any(u.endswith("/636000001/track") for u, _, _ in calls)
+    assert "Open Waters AIS" in "".join(m.value for m in at.markdown)          # credit line shown with the map

@@ -445,6 +445,7 @@ if show_ais and not ais.empty:
         st.dataframe(ais[["area", "name", "category", "state", "sog", "destination", "eta", "draught", "flag",
                           "age_min", "mmsi", "imo"]].sort_values(["area", "state"]),
                      hide_index=True, width="stretch")
+        st.page_link("views/vessels.py", label="See where one of these vessels has been in Vessel tracking", icon="🚢")
 
 # ---------------------------------------------------------------- tables
 def full_height(n_rows: int) -> int:

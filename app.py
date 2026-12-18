@@ -14,5 +14,6 @@ except Exception:  # no secrets.toml locally
 
 st.navigation([
     st.Page("views/dashboard.py", title="Dashboard", icon="⚓", default=True),
+    st.Page("views/vessels.py", title="Vessel tracking", icon="🚢"),
     st.Page("views/admin.py", title="Admin", icon="⚙️"),
 ]).run()

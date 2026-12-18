@@ -34,6 +34,12 @@ def _user_agent(acfg: dict) -> str:
     return "port-disruption-monitor/0.3" + (f" ({contact})" if contact else "")
 
 
+def headers(acfg: dict) -> dict:
+    """User-Agent, plus the personal token (OPENWATERS_TOKEN) when one is set: it raises the anonymous limits."""
+    token = os.getenv(acfg.get("token_env", "OPENWATERS_TOKEN"), "")
+    return {"User-Agent": _user_agent(acfg), **({"Authorization": f"Bearer {token}"} if token else {})}
+
+
 def areas(cfg: dict) -> list[dict]:
     """One box per port and chokepoint: centre +/- half-size degrees (per-entry `ais_box_deg` overrides)."""
     acfg = cfg.get("ais", {})
@@ -99,7 +105,7 @@ def fetch_snapshot(cfg: dict, timeout: int = 30, session=None) -> tuple[pd.DataF
     """(one row per vessel in a monitored area, {source: credit line}). Raises if every request fails."""
     acfg = cfg.get("ais", {})
     token = os.getenv(acfg.get("token_env", "OPENWATERS_TOKEN"), "")
-    headers = {"User-Agent": _user_agent(acfg), **({"Authorization": f"Bearer {token}"} if token else {})}
+    hdrs = headers(acfg)
     boxes = areas(cfg)
     http = session or requests
     now = datetime.now(timezone.utc)
@@ -112,7 +118,7 @@ def fetch_snapshot(cfg: dict, timeout: int = 30, session=None) -> tuple[pd.DataF
         params += [("kind", "vessel"), ("type", acfg.get("types", "70-89")),
                    ("max_age", acfg.get("max_age", "6h"))]
         try:
-            r = http.get(VESSELS_URL, params=params, headers=headers, timeout=timeout)
+            r = http.get(VESSELS_URL, params=params, headers=hdrs, timeout=timeout)
             if r.status_code == 429:  # penalties grow with each repeat: stop for this run
                 errors.append(f"rate limited ({r.headers.get('Retry-After', '?')} s)")
                 break
@@ -169,15 +175,22 @@ def area_summary(snap: pd.DataFrame, events: pd.DataFrame | None = None) -> pd.D
         "moored": g["state"].apply(lambda s: int((s == "moored").sum())),
         "stopped": g["state"].apply(lambda s: int((s == "stopped").sum())),
     }).reset_index()
-    out["active_event"] = ""
-    if events is not None and not events.empty:
-        act = events[events["status"] != "resolved"].sort_values("severity", ascending=False)
-        for i, r in out.iterrows():
-            col = "port_name" if r["area_kind"] == "port" else "chokepoint"
-            hit = act[act[col] == r["area"]]
-            if not hit.empty:
-                out.at[i, "active_event"] = f"S{hit.iloc[0]['severity']} {hit.iloc[0]['event_type'].replace('_', ' ')}"
+    labels = active_events(events)
+    out["active_event"] = [labels.get((k, a), "") for a, k in zip(out["area"], out["area_kind"])]
     return out.sort_values(["active_event", "at_anchor", "vessels"], ascending=[False, False, False])[cols]
+
+
+def active_events(events: pd.DataFrame | None) -> dict[tuple[str, str], str]:
+    """{(area_kind, area): 'S4 closure'}: the most severe unresolved event at each port and chokepoint."""
+    out: dict[tuple[str, str], str] = {}
+    if events is None or events.empty:
+        return out
+    act = events[events["status"] != "resolved"].sort_values("severity", ascending=False)
+    for r in act.itertuples():
+        for kind, place in (("port", r.port_name), ("chokepoint", r.chokepoint)):
+            if isinstance(place, str) and place and (kind, place) not in out:
+                out[(kind, place)] = f"S{r.severity} {str(r.event_type).replace('_', ' ')}"
+    return out
 
 
 def valid_imo(x) -> int | None:
