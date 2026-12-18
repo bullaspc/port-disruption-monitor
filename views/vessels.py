@@ -4,7 +4,7 @@ vessel schedule), see its last known state and registered particulars, and where
 The tracked vessel's MMSI is kept in the URL (?mmsi=...), so a view can be bookmarked or shared.
 """
 import html
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -15,8 +15,9 @@ from port_monitor.ais import active_events, areas, credit_line, valid_imo
 from port_monitor.config import load_config
 from port_monitor.impact import load_schedule
 from port_monitor.store import Store
-from port_monitor.tracking import (LAND_URL, PERIODS, areas_on_track, fit_view, legs_over_land, load_land,
-                                   match_imo, search_vessels, track_gpx, track_legs, vessel_details, vessel_track)
+from port_monitor.tracking import (LAND_URL, MAX_TRACK_DAYS, areas_on_track, date_window, fit_view, legs_over_land,
+                                   load_land, match_imo, pick_interval, search_vessels, track_gpx, track_legs,
+                                   vessel_details, vessel_track)
 
 cfg = load_config()
 acfg = cfg.get("ais", {})
@@ -52,10 +53,10 @@ def details(mmsi: str):
 
 
 @st.cache_data(ttl=600, show_spinner="Loading track...")
-def track(mmsi: str, period: str):
-    span, interval = PERIODS[period]
+def track(mmsi: str, start: date, end: date):
+    t0, t1, _ = date_window(start, end)
     try:
-        return *vessel_track(cfg, mmsi, datetime.now(timezone.utc) - span, interval=interval), None
+        return *vessel_track(cfg, mmsi, t0, t1, interval=pick_interval(t1 - t0)), None
     except Exception as e:  # noqa: BLE001
         return pd.DataFrame(), {}, {}, str(e)
 
@@ -170,9 +171,21 @@ if det is None:
     st.warning(f"Open Waters has never heard MMSI {mmsi}.")
     st.stop()
 
-head, per = st.columns([3, 1], vertical_alignment="bottom")
+head, per = st.columns([2, 1], vertical_alignment="bottom")
 head.subheader(f"{det['name'] or 'Unnamed vessel'} · MMSI {det['mmsi']}")
-period = per.selectbox("Track period", list(PERIODS), index=2)
+today = datetime.now(timezone.utc).date()
+first_heard = pd.to_datetime(det["first_seen"], utc=True, errors="coerce")
+earliest = min(first_heard.date() if pd.notna(first_heard) else today - timedelta(days=5 * 365), today)
+days = per.date_input("Track dates (UTC)", value=(max(today - timedelta(days=7), earliest), today),
+                      min_value=earliest, max_value=today, format="DD/MM/YYYY", key=f"dates_{mmsi}",
+                      help=f"Any range from the day the vessel was first heard, up to {MAX_TRACK_DAYS} days. "
+                           "Longer ranges are sampled more sparsely (at most ~1,000 positions).")
+start_day, end_day = (days[0], days[-1]) if days else (today, today)   # one date picked so far: that day
+t0, t1, clipped = date_window(start_day, end_day)
+last_day = (t1 - timedelta(seconds=1)).date()
+period = f"{t0:%d %b %Y}" + (f" – {last_day:%d %b %Y}" if last_day != t0.date() else "")
+if clipped:
+    st.caption(f"Tracks cover at most {MAX_TRACK_DAYS} days: showing {period}.")
 
 k = st.columns(5)
 k[0].metric("State", det["state"], help=f"AIS navigational status: {det['nav_status'] or 'not sent'}")
@@ -214,13 +227,13 @@ if det["particulars"]:
                        else f"{s.get('credit', k)} ({s.get('license', 'see source')})" for k, s in srcs.items()))
 
 # ---------------------------------------------------------------- track
-tr, meta, tr_credits, err = track(str(mmsi), period)
+tr, meta, tr_credits, err = track(str(mmsi), start_day, end_day)
 credit = credit_line({**det_credits, **tr_credits})
 if err:
     st.error(f"Track unavailable: {err}")
     tr = pd.DataFrame()
 elif tr.empty:
-    st.info(f"No positions heard from this vessel in the {period.lower()}. "
+    st.info(f"No positions heard from this vessel in {period}. "
             f"Last heard {ago(det['age_min'])}" + (f" near {det['near']}." if det["near"] else "."))
 
 passes = areas_on_track(tr, cfg) if not tr.empty else pd.DataFrame()
@@ -255,12 +268,12 @@ if not tr.empty:
         layers.append(pdk.Layer("PathLayer", sea[["path"]].assign(tip=f"{det['name']} track"), get_path="path",
                                 get_color=TRACK_RGB, width_min_pixels=2, pickable=True))
     layers.append(pdk.Layer("ScatterplotLayer", t[["lat", "lon", "color", "tip"]], get_position="[lon, lat]",
-                            get_fill_color="color", get_radius=1, radius_min_pixels=2.5, radius_max_pixels=2.5,
-                            pickable=True))
+                            get_fill_color="color", get_radius=1, radius_min_pixels=5, radius_max_pixels=5,
+                            stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1, pickable=True))
     first = t.iloc[[0]].assign(tip="Start of period · " + t["tip"].iloc[0])
     layers.append(pdk.Layer("ScatterplotLayer", first, get_position="[lon, lat]", get_fill_color=[255, 255, 255],
                             get_line_color=TRACK_RGB, stroked=True, line_width_min_pixels=2, get_radius=1,
-                            radius_min_pixels=5, radius_max_pixels=5, pickable=True))
+                            radius_min_pixels=7, radius_max_pixels=7, pickable=True))
 
 if det["lat"] is not None:  # last known position, on top
     now_pt = pd.DataFrame([{"lat": det["lat"], "lon": det["lon"], "label": det["name"] or str(det["mmsi"]),
@@ -269,18 +282,18 @@ if det["lat"] is not None:  # last known position, on top
                                    f"Last heard {ago(det['age_min'])}"}])
     layers.append(pdk.Layer("ScatterplotLayer", now_pt, get_position="[lon, lat]", get_fill_color="color",
                             get_line_color=[255, 255, 255], stroked=True, line_width_min_pixels=2, get_radius=1,
-                            radius_min_pixels=8, radius_max_pixels=8, pickable=True))
+                            radius_min_pixels=10, radius_max_pixels=10, pickable=True))
     layers.append(pdk.Layer("TextLayer", now_pt, get_position="[lon, lat]", get_text="label", get_size=13,
                             font_weight='"bold"', get_color=[15, 23, 42], get_pixel_offset=[0, -16],
                             font_settings={"sdf": True}, outline_width=2, outline_color=[255, 255, 255]))
 
-lats = list(tr["lat"]) if not tr.empty else []
-lons = list(tr["lon"]) if not tr.empty else []
-if det["lat"] is not None:
-    lats, lons = lats + [det["lat"]], lons + [det["lon"]]
-lat, lon, zoom = fit_view(lats, lons)
+# frame the picked dates' track; the last known position only when they hold none (it may be months later)
+if not tr.empty:
+    lat, lon, zoom = fit_view(list(tr["lat"]), list(tr["lon"]))
+else:
+    lat, lon, zoom = fit_view([det["lat"]], [det["lon"]])
 st.pydeck_chart(pdk.Deck(map_style=None, initial_view_state=pdk.ViewState(latitude=lat, longitude=lon, zoom=zoom),
-                         layers=layers, tooltip={"text": "{tip}"}), height=450, key=f"map_{mmsi}_{period}")
+                         layers=layers, tooltip={"text": "{tip}"}), height=450, key=f"map_{mmsi}_{start_day}_{end_day}")
 
 
 def dot(c, size=9, ring="#fff"):
@@ -313,12 +326,12 @@ if not tr.empty:
                + (f", {len(over_land)} stretch(es) not joined where the line between reports would cross land"
                   if len(over_land) else "")
                + (f" (land check unavailable: {land_err})" if land_err else "")
-               + (". Cap reached: only the newest positions are shown, pick a shorter period for the start."
+               + (". Cap reached: only the newest positions are shown, pick a shorter range for the start."
                   if meta.get("truncated") else "."))
 
     st.subheader("Monitored ports & chokepoints on this track")
     if passes.empty:
-        st.write(f"None in the {period.lower()}.")
+        st.write(f"None in {period}.")
     else:
         ev = Store(cfg["storage"]["sqlite_path"]).events_df(days=30)
         labels = active_events(ev[~ev["url"].str.startswith(DEMO_URL)])

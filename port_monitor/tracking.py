@@ -15,7 +15,7 @@ import functools
 import html
 import json
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -27,10 +27,11 @@ from .ais import NAV_STATUS, _assign, _state, areas, headers, valid_imo
 
 API = "https://ais.openwaters.io/v1/vessels"
 
-# track period -> (span, sampling interval): at most ~1,000 positions, the anonymous / personal-token cap
-PERIODS = {"Last 24 hours": (timedelta(hours=24), "2m"), "Last 3 days": (timedelta(days=3), "5m"),
-           "Last 7 days": (timedelta(days=7), "15m"), "Last 30 days": (timedelta(days=30), "1h"),
-           "Last 90 days": (timedelta(days=90), "3h"), "Last 12 months": (timedelta(days=365), "12h")}
+MAX_TRACK_DAYS = 366   # one track request covers at most this
+# sampling intervals, finest first: a track gets the finest that stays under ~1,000 positions, the anonymous /
+# personal-token cap (24 h -> 2 min, 7 days -> 15 min, 30 days -> 1 h, 366 days -> 12 h)
+INTERVALS = [("2m", 120), ("5m", 300), ("10m", 600), ("15m", 900), ("30m", 1800), ("1h", 3600), ("2h", 7200),
+             ("3h", 10800), ("6h", 21600), ("12h", 43200)]
 
 VESSEL_COLUMNS = ["mmsi", "name", "imo", "callsign", "flag", "type_label", "ship_type", "length", "beam",
                   "draught", "destination", "eta", "state", "nav_status", "sog", "cog", "heading", "lat", "lon",
@@ -132,6 +133,23 @@ def vessel_details(cfg: dict, mmsi, session=None) -> tuple[dict | None, dict]:
 
 def _iso(t: datetime) -> str:
     return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pick_interval(span: timedelta, max_points: int = 950) -> str:
+    """The finest sampling interval that keeps a track over `span` under max_points positions."""
+    secs = span.total_seconds()
+    return next((label for label, s in INTERVALS if secs / s <= max_points), INTERVALS[-1][0])
+
+
+def date_window(start: date, end: date, now: datetime | None = None) -> tuple[datetime, datetime, bool]:
+    """(from, to, clipped) in UTC for whole days start..end: from start 00:00 to the end of the end day, or now
+    if that is sooner. A range over MAX_TRACK_DAYS keeps its last MAX_TRACK_DAYS (clipped=True)."""
+    now = now or datetime.now(timezone.utc)
+    start, end = min(start, end), max(start, end)
+    t0 = datetime.combine(start, time.min, tzinfo=timezone.utc)
+    t1 = min(datetime.combine(end + timedelta(days=1), time.min, tzinfo=timezone.utc), now)
+    clipped = t1 - t0 > timedelta(days=MAX_TRACK_DAYS)
+    return (t1 - timedelta(days=MAX_TRACK_DAYS) if clipped else t0), t1, clipped
 
 
 def vessel_track(cfg: dict, mmsi, start: datetime, end: datetime | None = None, interval: str | None = None,

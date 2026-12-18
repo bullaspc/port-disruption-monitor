@@ -753,6 +753,20 @@ def test_tracking_search_details_track_and_passes(cfg):
     assert tracking.fit_view([], []) == (23.0, 45.0, 3.0)
 
 
+def test_track_dates_and_sampling():
+    from datetime import date, timedelta
+    from port_monitor import tracking
+    now = datetime(2026, 12, 18, 13, 30, tzinfo=timezone.utc)
+    t0, t1, clipped = tracking.date_window(date(2026, 12, 11), date(2026, 12, 18), now)
+    assert (t0, t1, clipped) == (datetime(2026, 12, 11, tzinfo=timezone.utc), now, False)   # today: up to now
+    t0, t1, _ = tracking.date_window(date(2026, 12, 5), date(2026, 12, 1), now)             # either order
+    assert (t0.day, t1.day) == (1, 6)                                                       # whole days
+    t0, t1, clipped = tracking.date_window(date(2024, 1, 1), date(2026, 12, 18), now)
+    assert clipped and t1 - t0 == timedelta(days=tracking.MAX_TRACK_DAYS)
+    assert [tracking.pick_interval(timedelta(days=d)) for d in (1, 3, 7, 30, 90, 366)] == \
+           ["2m", "5m", "15m", "1h", "3h", "12h"]
+
+
 def test_tracking_refusals(cfg):
     from port_monitor import tracking
     with pytest.raises(tracking.AISError, match="try again in 60 s"):
@@ -840,6 +854,7 @@ def test_vessels_page_renders(monkeypatch, tmp_path):
     at.run()
     assert not at.exception
     assert any("DEMO TRACKER" in s.value for s in at.subheader)
+    assert at.date_input[0].label == "Track dates (UTC)" and len(at.date_input[0].value) == 2   # last 7 days
     assert [m.value for m in at.metric][:2] == ["at anchor", "–"]
     assert any(u.endswith("/636000001/track") for u, _, _ in calls)
     assert "Open Waters AIS" in "".join(m.value for m in at.markdown)          # credit line shown with the map
@@ -847,3 +862,10 @@ def test_vessels_page_renders(monkeypatch, tmp_path):
     paths = [d["path"] for layer in deck["layers"] if layer["@@type"] == "PathLayer" for d in layer["data"]]
     assert paths == [[[55.5, 25.45], [55.06, 25.02], [55.07, 25.01]]]          # the leg over the island is not drawn
     assert "1 stretch(es) not joined" in "".join(c.value for c in at.caption)
+    from datetime import timedelta
+    d0 = datetime.now(timezone.utc).date() - timedelta(days=17)
+    at.date_input[0].set_value((d0, d0 + timedelta(days=1))).run()               # pick a range on the calendar
+    assert not at.exception
+    params = [p for u, p, _ in calls if u.endswith("/track")][-1]
+    assert params == {"from": f"{d0:%Y-%m-%d}T00:00:00Z", "to": f"{d0 + timedelta(days=2):%Y-%m-%d}T00:00:00Z",
+                      "interval": "5m"}
