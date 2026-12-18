@@ -817,6 +817,7 @@ def test_track_legs_over_land_are_flagged(cfg, tmp_path):
 
 
 def test_vessels_page_renders(monkeypatch, tmp_path):
+    import json
     from streamlit.testing.v1 import AppTest
     import streamlit as st
     from port_monitor import tracking
@@ -842,6 +843,7 @@ def test_vessels_page_renders(monkeypatch, tmp_path):
     assert [m.value for m in at.metric][:2] == ["at anchor", "–"]
     assert any(u.endswith("/636000001/track") for u, _, _ in calls)
     assert "Open Waters AIS" in "".join(m.value for m in at.markdown)          # credit line shown with the map
-    deck = at.get("deck_gl_json_chart")[0].proto.json
-    assert deck.count("PathStyleExtension") == 1                               # the leg over the island is dashed
-    assert "the straight line between them crosses land" in deck
+    deck = json.loads(at.get("deck_gl_json_chart")[0].proto.json)
+    paths = [d["path"] for layer in deck["layers"] if layer["@@type"] == "PathLayer" for d in layer["data"]]
+    assert paths == [[[55.5, 25.45], [55.06, 25.02], [55.07, 25.01]]]          # the leg over the island is not drawn
+    assert "1 stretch(es) not joined" in "".join(c.value for c in at.caption)

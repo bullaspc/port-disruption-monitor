@@ -62,7 +62,7 @@ def track(mmsi: str, period: str):
 
 @st.cache_resource(show_spinner="Loading coastline...")
 def land():
-    """(Natural Earth land polygons, error): legs whose straight line crosses land are drawn dashed."""
+    """(Natural Earth land polygons, error): positions are not joined where the straight line crosses land."""
     try:
         return load_land(acfg.get("land_url", LAND_URL), str(Path(cfg["storage"]["sqlite_path"]).parent / "land")), None
     except Exception as e:  # noqa: BLE001  (offline, or shapely missing: every leg is drawn solid)
@@ -246,21 +246,14 @@ if not tr.empty:
     t["color"] = t["state"].map(STATE_RGB).apply(lambda c: c if isinstance(c, list) else STATE_RGB["unknown"])
     t["tip"] = (t["time"].dt.strftime("%d %b %H:%M UTC").fillna("time unknown") + " · " + t["state"] + "\n"
                 + t["sog"].map(lambda s: num(s, ".1f", " kn")) + " · course " + t["cog"].map(lambda s: num(s, ".0f", "°")))
-    # one line per heard stretch (none across a coverage gap); dashed where the straight line between two
-    # reports crosses land: they are too far apart and the vessel went around
+    # positions joined only where the line could have been sailed: not across a coverage gap, nor where the
+    # straight line between two reports crosses land (the vessel went around, or a position is wrong)
     land_idx, land_err = land()
     legs = track_legs(t, legs_over_land(t, land_idx, acfg.get("land_min_km", 1.0)))
-    legs["tip"] = [f"Reports {h:g} h apart and the straight line between them crosses land: "
-                   "the vessel went around (or one position is wrong)"
-                   if over else f"{det['name']} track" for h, over in zip(legs["hours"].fillna(0), legs["over_land"])]
     sea, over_land = legs[~legs["over_land"].astype(bool)], legs[legs["over_land"].astype(bool)]
     if not sea.empty:
-        layers.append(pdk.Layer("PathLayer", sea[["path", "tip"]], get_path="path", get_color=TRACK_RGB,
-                                width_min_pixels=2, pickable=True))
-    if not over_land.empty:
-        layers.append(pdk.Layer("PathLayer", over_land[["path", "tip"]], get_path="path", get_color=TRACK_RGB,
-                                width_min_pixels=2, get_dash_array=[4, 4], dash_justified=True, pickable=True,
-                                extensions=[{"@@type": "PathStyleExtension", "dash": True}]))
+        layers.append(pdk.Layer("PathLayer", sea[["path"]].assign(tip=f"{det['name']} track"), get_path="path",
+                                get_color=TRACK_RGB, width_min_pixels=2, pickable=True))
     layers.append(pdk.Layer("ScatterplotLayer", t[["lat", "lon", "color", "tip"]], get_position="[lon, lat]",
                             get_fill_color="color", get_radius=1, radius_min_pixels=2.5, radius_max_pixels=2.5,
                             pickable=True))
@@ -296,13 +289,13 @@ def dot(c, size=9, ring="#fff"):
             f'margin:0 3px 0 10px"></span>')
 
 
-def line(style="solid"):
-    return (f'<span style="display:inline-block;width:18px;border-top:2px {style} rgb({",".join(map(str, TRACK_RGB))});'
+def line():
+    return (f'<span style="display:inline-block;width:18px;border-top:2px solid rgb({",".join(map(str, TRACK_RGB))});'
             'vertical-align:middle;margin:0 3px 0 10px"></span>')
 
 
 st.markdown('<div style="font-size:12px;line-height:1.9;color:#374151"><b>Track</b>' + line() + "path heard"
-            + line("dashed") + "crosses land: the vessel went around (or a position is wrong)"
+            + " (not joined across land or coverage gaps: only the reported positions are shown)"
             + dot([255, 255, 255], 10, f"rgb({','.join(map(str, TRACK_RGB))})") + "start of period"
             + dot(STATE_RGB.get(det["state"], STATE_RGB["unknown"]), 13) + "last known position"
             + "<br><b>Positions</b> (hover for time and speed)"
@@ -317,7 +310,7 @@ if not tr.empty:
     st.caption(f"{len(tr)} position(s) from {tr['time'].min():%d %b %H:%M} to {tr['time'].max():%d %b %H:%M} UTC"
                + (f", at most one every {every // 60} min" if every else "")
                + (f", {tr['segment'].max()} coverage gap(s) left undrawn" if tr["segment"].max() else "")
-               + (f", {len(over_land)} stretch(es) dashed where the line between reports crosses land"
+               + (f", {len(over_land)} stretch(es) not joined where the line between reports would cross land"
                   if len(over_land) else "")
                + (f" (land check unavailable: {land_err})" if land_err else "")
                + (". Cap reached: only the newest positions are shown, pick a shorter period for the start."
