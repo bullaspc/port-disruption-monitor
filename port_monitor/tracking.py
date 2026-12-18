@@ -11,10 +11,15 @@ Docs: https://openwaters.io/api/ais/ - a supplement to onboard AIS, not for navi
 """
 from __future__ import annotations
 
+import functools
 import html
+import json
 import math
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -32,6 +37,9 @@ VESSEL_COLUMNS = ["mmsi", "name", "imo", "callsign", "flag", "type_label", "ship
                   "near", "seen", "age_min", "first_seen", "source"]
 TRACK_COLUMNS = ["time", "lat", "lon", "sog", "cog", "heading", "nav_status", "state", "segment"]
 PASS_COLUMNS = ["area", "area_kind", "entered", "left", "hours", "positions", "stopped", "min_sog"]
+LEG_COLUMNS = ["path", "over_land", "start", "end", "hours", "km"]
+# Natural Earth 1:10m land polygons (public domain), downloaded once into output/land
+LAND_URL = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_10m_land.geojson"
 
 
 class AISError(RuntimeError):
@@ -228,3 +236,124 @@ def track_gpx(track: pd.DataFrame, name: str, credit: str) -> str:
             '<gpx version="1.1" creator="port-disruption-monitor" xmlns="http://www.topografix.com/GPX/1/1">'
             f"<metadata><desc>{html.escape(credit)}. Not for navigation.</desc></metadata>"
             f"<trk><name>{html.escape(name)}</name>{''.join(segs)}</trk></gpx>\n")
+
+
+# ---------------------------------------------------------------- legs over land
+def haversine_km(lat1, lon1, lat2, lon2):
+    """Great-circle distance in km (numpy arrays or scalars)."""
+    lat1, lon1, lat2, lon2 = map(np.radians, (lat1, lon1, lat2, lon2))
+    a = np.sin((lat2 - lat1) / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2
+    return 2 * 6371.0 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+
+@functools.lru_cache(maxsize=2)
+def load_land(source: str, cache_dir: str):
+    """Land polygons as (STRtree, tiles). `source` is a GeoJSON URL, downloaded once into cache_dir, or a local
+    path. Large polygons are cut into 5-degree tiles, so a leg is only intersected with the coastline near it
+    (about 1.5 s once for Natural Earth 1:10m, then milliseconds a track). Needs shapely."""
+    import shapely
+    from shapely.geometry import shape
+    from shapely.strtree import STRtree
+
+    if source.startswith(("http://", "https://")):
+        path = Path(cache_dir) / Path(urlparse(source).path).name
+        if not path.exists():
+            r = requests.get(source, timeout=120)
+            r.raise_for_status()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".part")
+            tmp.write_bytes(r.content)
+            tmp.replace(path)   # never leave a half-written file to be read next time
+    else:
+        path = Path(source)
+    tiles = []
+    for f in json.loads(path.read_text(encoding="utf-8")).get("features", []):
+        g = shape(f["geometry"])
+        for poly in getattr(g, "geoms", [g]):
+            if len(poly.exterior.coords) < 2000:
+                tiles.append(poly)
+                continue
+            x0, y0, x1, y1 = poly.bounds
+            for x in np.arange(math.floor(x0 / 5) * 5, x1, 5):
+                for y in np.arange(math.floor(y0 / 5) * 5, y1, 5):
+                    piece = shapely.clip_by_rect(poly, x, y, x + 5, y + 5)
+                    if not piece.is_empty:
+                        tiles.append(piece)
+    tiles = np.array(tiles, dtype=object)
+    return STRtree(tiles), tiles
+
+
+def legs_over_land(track: pd.DataFrame, land, min_km: float = 1.0) -> np.ndarray:
+    """One flag per leg (position i to i+1): True where the straight line between two reports crosses at least
+    `min_km` of land. The vessel cannot have sailed that line: the reports are too far apart and it went around.
+    Land a leg starts or ends on is not counted: a ship at a berth is often inside the generalised coastline
+    (dug basins, reclaimed quays). Shorter crossings are ignored for the same reason. Legs across a coverage
+    gap (not drawn) are False."""
+    n = len(track)
+    if n < 2 or land is None:
+        return np.zeros(max(n - 1, 0), dtype=bool)
+    import shapely
+    tree, tiles = land
+    xy = track[["lon", "lat"]].to_numpy(dtype=float)
+    lines = shapely.linestrings(np.stack([xy[:-1], xy[1:]], axis=1))
+    li, ti = tree.query(lines, predicate="intersects")
+    on_land = np.zeros(n - 1)
+    if len(li):
+        try:
+            pieces = shapely.intersection(lines[li], tiles[ti])
+        except shapely.errors.GEOSException:   # an odd tile: cut one by one, skip what fails
+            pieces = np.array([_safe_cut(lines[a], tiles[b]) for a, b in zip(li, ti)], dtype=object)
+        for leg in np.unique(li):
+            on_land[leg] = _crossed(pieces[li == leg], xy[leg], xy[leg + 1])
+    # pieces lie along their leg, so the share of its length in degrees is its share in km
+    share = np.divide(on_land, shapely.length(lines), out=np.zeros(n - 1), where=shapely.length(lines) > 0)
+    km = haversine_km(xy[:-1, 1], xy[:-1, 0], xy[1:, 1], xy[1:, 0])
+    seg = track["segment"].to_numpy()
+    return (share * km >= min_km) & (seg[1:] == seg[:-1])
+
+
+def _safe_cut(line, tile):
+    import shapely
+    try:
+        return line.intersection(tile)
+    except Exception:  # noqa: BLE001
+        return shapely.LineString()
+
+
+def _crossed(pieces, start, end) -> float:
+    """Length (degrees) of the land a leg crosses between its ends: pieces from neighbouring tiles are
+    joined first, then any stretch that touches the start or end of the leg is left out."""
+    import shapely
+    parts = [g for piece in pieces for g in shapely.get_parts(piece) if g.geom_type == "LineString" and g.length > 0]
+    if not parts:
+        return 0.0
+    ends = shapely.points([start, end])
+    return float(sum(g.length for g in shapely.get_parts(shapely.line_merge(shapely.MultiLineString(parts)))
+                     if shapely.distance(g, ends).min() > 1e-7))
+
+
+def track_legs(track: pd.DataFrame, over_land) -> pd.DataFrame:
+    """The track as paths to draw: consecutive legs with the same over_land flag joined, within one heard
+    stretch (nothing is drawn across a coverage gap). start/end/hours/km describe each path."""
+    rows: list[dict] = []
+    if track is None or len(track) < 2:
+        return pd.DataFrame(columns=LEG_COLUMNS)
+    lat, lon = track["lat"].to_numpy(dtype=float), track["lon"].to_numpy(dtype=float)
+    times, seg = list(track["time"]), track["segment"].to_numpy()
+    km = haversine_km(lat[:-1], lon[:-1], lat[1:], lon[1:])
+    cur = None
+    for i in range(len(track) - 1):
+        if seg[i] != seg[i + 1]:
+            cur = None
+            continue
+        flag = bool(over_land[i])
+        if cur is None or cur["over_land"] != flag:
+            cur = {"path": [[lon[i], lat[i]]], "over_land": flag, "start": times[i], "km": 0.0}
+            rows.append(cur)
+        cur["path"].append([lon[i + 1], lat[i + 1]])
+        cur["end"], cur["km"] = times[i + 1], cur["km"] + float(km[i])
+    for r in rows:
+        r["hours"] = (round((r["end"] - r["start"]).total_seconds() / 3600, 1)
+                      if pd.notna(r["start"]) and pd.notna(r["end"]) else None)
+        r["km"] = round(r["km"], 1)
+    return pd.DataFrame(rows, columns=LEG_COLUMNS)

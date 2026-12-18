@@ -15,8 +15,8 @@ from port_monitor.ais import active_events, areas, credit_line, valid_imo
 from port_monitor.config import load_config
 from port_monitor.impact import load_schedule
 from port_monitor.store import Store
-from port_monitor.tracking import (PERIODS, areas_on_track, fit_view, match_imo, search_vessels, track_gpx,
-                                   vessel_details, vessel_track)
+from port_monitor.tracking import (LAND_URL, PERIODS, areas_on_track, fit_view, legs_over_land, load_land,
+                                   match_imo, search_vessels, track_gpx, track_legs, vessel_details, vessel_track)
 
 cfg = load_config()
 acfg = cfg.get("ais", {})
@@ -58,6 +58,15 @@ def track(mmsi: str, period: str):
         return *vessel_track(cfg, mmsi, datetime.now(timezone.utc) - span, interval=interval), None
     except Exception as e:  # noqa: BLE001
         return pd.DataFrame(), {}, {}, str(e)
+
+
+@st.cache_resource(show_spinner="Loading coastline...")
+def land():
+    """(Natural Earth land polygons, error): legs whose straight line crosses land are drawn dashed."""
+    try:
+        return load_land(acfg.get("land_url", LAND_URL), str(Path(cfg["storage"]["sqlite_path"]).parent / "land")), None
+    except Exception as e:  # noqa: BLE001  (offline, or shapely missing: every leg is drawn solid)
+        return None, str(e)
 
 
 def pick_row(df: pd.DataFrame, cols: list[str], key: str, config: dict | None = None):
@@ -237,11 +246,21 @@ if not tr.empty:
     t["color"] = t["state"].map(STATE_RGB).apply(lambda c: c if isinstance(c, list) else STATE_RGB["unknown"])
     t["tip"] = (t["time"].dt.strftime("%d %b %H:%M UTC").fillna("time unknown") + " · " + t["state"] + "\n"
                 + t["sog"].map(lambda s: num(s, ".1f", " kn")) + " · course " + t["cog"].map(lambda s: num(s, ".0f", "°")))
-    paths = pd.DataFrame([{"path": g[["lon", "lat"]].values.tolist(), "tip": f"{det['name']} track"}
-                          for _, g in t.groupby("segment") if len(g) > 1])
-    if not paths.empty:  # one line per heard stretch: no straight line drawn across a coverage gap
-        layers.append(pdk.Layer("PathLayer", paths, get_path="path", get_color=TRACK_RGB, width_min_pixels=2,
-                                pickable=True))
+    # one line per heard stretch (none across a coverage gap); dashed where the straight line between two
+    # reports crosses land: they are too far apart and the vessel went around
+    land_idx, land_err = land()
+    legs = track_legs(t, legs_over_land(t, land_idx, acfg.get("land_min_km", 1.0)))
+    legs["tip"] = [f"Reports {h:g} h apart and the straight line between them crosses land: "
+                   "the vessel went around (or one position is wrong)"
+                   if over else f"{det['name']} track" for h, over in zip(legs["hours"].fillna(0), legs["over_land"])]
+    sea, over_land = legs[~legs["over_land"].astype(bool)], legs[legs["over_land"].astype(bool)]
+    if not sea.empty:
+        layers.append(pdk.Layer("PathLayer", sea[["path", "tip"]], get_path="path", get_color=TRACK_RGB,
+                                width_min_pixels=2, pickable=True))
+    if not over_land.empty:
+        layers.append(pdk.Layer("PathLayer", over_land[["path", "tip"]], get_path="path", get_color=TRACK_RGB,
+                                width_min_pixels=2, get_dash_array=[4, 4], dash_justified=True, pickable=True,
+                                extensions=[{"@@type": "PathStyleExtension", "dash": True}]))
     layers.append(pdk.Layer("ScatterplotLayer", t[["lat", "lon", "color", "tip"]], get_position="[lon, lat]",
                             get_fill_color="color", get_radius=1, radius_min_pixels=2.5, radius_max_pixels=2.5,
                             pickable=True))
@@ -277,15 +296,20 @@ def dot(c, size=9, ring="#fff"):
             f'margin:0 3px 0 10px"></span>')
 
 
-line = (f'<span style="display:inline-block;width:18px;border-top:2px solid rgb({",".join(map(str, TRACK_RGB))});'
-        'vertical-align:middle;margin:0 3px 0 10px"></span>')
-st.markdown('<div style="font-size:12px;line-height:1.9;color:#374151"><b>Track</b>' + line + "path heard"
+def line(style="solid"):
+    return (f'<span style="display:inline-block;width:18px;border-top:2px {style} rgb({",".join(map(str, TRACK_RGB))});'
+            'vertical-align:middle;margin:0 3px 0 10px"></span>')
+
+
+st.markdown('<div style="font-size:12px;line-height:1.9;color:#374151"><b>Track</b>' + line() + "path heard"
+            + line("dashed") + "crosses land: the vessel went around (or a position is wrong)"
             + dot([255, 255, 255], 10, f"rgb({','.join(map(str, TRACK_RGB))})") + "start of period"
             + dot(STATE_RGB.get(det["state"], STATE_RGB["unknown"]), 13) + "last known position"
             + "<br><b>Positions</b> (hover for time and speed)"
             + "".join(dot(STATE_RGB[s]) + s for s in ("under way", "at anchor", "moored", "stopped"))
             + dot([107, 114, 128], 7) + "monitored port / chokepoint"
-            + f'<br><span style="color:#6b7280">AIS: {html.escape(credit)}. Not for navigation.</span></div>',
+            + f'<br><span style="color:#6b7280">AIS: {html.escape(credit)}. Coastline: Natural Earth. '
+              'Not for navigation.</span></div>',
             unsafe_allow_html=True)
 
 if not tr.empty:
@@ -293,6 +317,9 @@ if not tr.empty:
     st.caption(f"{len(tr)} position(s) from {tr['time'].min():%d %b %H:%M} to {tr['time'].max():%d %b %H:%M} UTC"
                + (f", at most one every {every // 60} min" if every else "")
                + (f", {tr['segment'].max()} coverage gap(s) left undrawn" if tr["segment"].max() else "")
+               + (f", {len(over_land)} stretch(es) dashed where the line between reports crosses land"
+                  if len(over_land) else "")
+               + (f" (land check unavailable: {land_err})" if land_err else "")
                + (". Cap reached: only the newest positions are shown, pick a shorter period for the start."
                   if meta.get("truncated") else "."))
 

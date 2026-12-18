@@ -774,11 +774,56 @@ def test_active_events_label_most_severe_unresolved():
     assert active_events(None) == {}
 
 
-def test_vessels_page_renders(monkeypatch):
+def _land_file(tmp_path):
+    """GeoJSON with a small island on the first leg of _track_feature, and a big round 'continent' (2,400
+    vertices, so it is cut into tiles) far away."""
+    import json
+    import math
+    island = [[56.10, 26.20], [56.20, 26.20], [56.20, 26.30], [56.10, 26.30], [56.10, 26.20]]
+    ring = [[30 + 4 * math.cos(a), 20 + 4 * math.sin(a)] for a in (2 * math.pi * i / 2400 for i in range(2400))]
+    feats = [{"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [poly]}}
+             for poly in (island, ring + ring[:1])]
+    path = tmp_path / "land.geojson"
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": feats}))
+    return path
+
+
+def test_track_legs_over_land_are_flagged(cfg, tmp_path):
+    from port_monitor import tracking
+    land = tracking.load_land(str(_land_file(tmp_path)), str(tmp_path))
+    assert len(land[1]) > 2                                                   # the big ring was tiled
+    tr, _, _ = tracking.vessel_track(cfg, 636000001, datetime.now(timezone.utc), session=_fake_ais_api([]))
+    over = tracking.legs_over_land(tr, land)
+    assert list(over) == [True, False, False, False]                          # leg 2 -> 3 is a coverage gap
+    legs = tracking.track_legs(tr, over)
+    assert list(legs["over_land"]) == [True, False] and [len(p) for p in legs["path"]] == [2, 3]
+    assert legs["hours"].iloc[0] == 2.0 and 60 < legs["km"].iloc[0] < 66
+    assert list(tracking.legs_over_land(tr, land, min_km=20)) == [False] * 4   # ~13 km over the island
+    assert list(tracking.legs_over_land(tr, None)) == [False] * 4              # no coastline: all solid
+    cross = pd.DataFrame({"lat": [20.0, 20.0], "lon": [24.0, 36.0], "segment": [0, 0]})   # through the continent
+    assert list(tracking.legs_over_land(cross, land)) == [True]
+    coast = pd.DataFrame({"lat": [26.199, 26.199], "lon": [56.0, 56.3], "segment": [0, 0]})  # misses the island
+    assert list(tracking.legs_over_land(coast, land)) == [False]
+    # a berth inside the coastline: the land a leg starts or ends on does not count, land in between does
+    berth = pd.DataFrame({"lat": [26.25, 26.25, 20.0, 20.0], "lon": [55.5, 56.15, 22.0, 30.0],
+                          "segment": [0, 0, 1, 1]})
+    assert list(tracking.legs_over_land(berth, land)) == [False, False, False]
+    out_of_port = pd.DataFrame({"lat": [20.0, 20.0], "lon": [30.0, 36.0], "segment": [0, 0]})
+    assert list(tracking.legs_over_land(out_of_port, land)) == [False]          # starts on land, then sea
+    across = pd.DataFrame({"lat": [26.25, 20.0], "lon": [56.15, 36.0], "segment": [0, 0]})
+    assert list(tracking.legs_over_land(across, land)) == [False]               # from the berth, out to sea
+    two = pd.DataFrame({"lat": [26.25, 26.25], "lon": [56.0, 56.3], "segment": [0, 0]})
+    assert list(tracking.legs_over_land(two, land)) == [True]                   # sea, island, sea
+
+
+def test_vessels_page_renders(monkeypatch, tmp_path):
     from streamlit.testing.v1 import AppTest
     import streamlit as st
     from port_monitor import tracking
     st.cache_data.clear()
+    st.cache_resource.clear()
+    real_load, land_file = tracking.load_land, _land_file(tmp_path)
+    monkeypatch.setattr(tracking, "load_land", lambda src, cache: real_load(str(land_file), str(tmp_path)))
     at = AppTest.from_file("../views/vessels.py", default_timeout=30).run()    # nothing picked: no API call
     assert not at.exception
     assert at.radio[0].options == ["Name or MMSI", "In a monitored area now", "From my schedule"]
@@ -797,3 +842,6 @@ def test_vessels_page_renders(monkeypatch):
     assert [m.value for m in at.metric][:2] == ["at anchor", "–"]
     assert any(u.endswith("/636000001/track") for u, _, _ in calls)
     assert "Open Waters AIS" in "".join(m.value for m in at.markdown)          # credit line shown with the map
+    deck = at.get("deck_gl_json_chart")[0].proto.json
+    assert deck.count("PathStyleExtension") == 1                               # the leg over the island is dashed
+    assert "the straight line between them crosses land" in deck

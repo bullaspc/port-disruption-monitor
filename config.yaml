@@ -54,6 +54,11 @@ ais:
   chokepoint_box_deg: 1.0           # per-entry `ais_box_deg` in ports/chokepoints overrides
   token_env: OPENWATERS_TOKEN
   keep_days: 30                     # snapshot history kept in SQLite
+  # Vessel tracking page: a track leg is drawn dashed where the straight line between two reports crosses
+  # land (they are too far apart: the vessel went around). Natural Earth 1:10m land, public domain,
+  # downloaded once (10 MB) into output/land; a local GeoJSON path works too.
+  land_url: https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_10m_land.geojson
+  land_min_km: 1.0                  # ignore shorter crossings: the coastline is generalised, a leg into a berth can clip it
 
 # Dashboard map: always opens on this view (it is not re-centred on the events shown).
 # Frames every port and chokepoint below, Suez/Haifa to Bab el-Mandeb, in the 300 px-high map.
