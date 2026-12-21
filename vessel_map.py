@@ -16,7 +16,8 @@ nav_status); legend_html() and credits() give the legend and the credit line to 
 
 Colour: diverging purple -> neutral gray -> green over speed_range (default 0-20 kn), the gray at center_kn
 (default the middle of the range, 10 kn). Faster than the range is darkest green. A hollow dot is a position with
-no speed reported. A faint thin line joins positions across a coverage gap (vessel not heard for a while).
+no speed reported. The track line runs in time order, coloured light blue (older) -> dark blue (newer), so you
+see which point came before which; it is fainter and thinner across a coverage gap (vessel not heard for a while).
 
 IMO: looking a vessel up by IMO alone needs an Open Waters feeder or partner token. Without one, pass the name
 as well (imo=..., name=...): the name search is then filtered by IMO, which every tier can see.
@@ -51,7 +52,7 @@ INTERVALS = [("2m", 120), ("5m", 300), ("10m", 600), ("15m", 900), ("30m", 1800)
 # Diverging slow -> fast: purple arm, neutral gray midpoint, green arm (ColorBrewer PRGn, 4 steps per arm)
 SLOW_TO_FAST = ["#762a83", "#9970ab", "#c2a5cf", "#e7d4e8", "#efefef", "#d9f0d3", "#a6dba0", "#5aae61", "#1b7837"]
 OUTLINE = [25, 25, 25]          # ring around every dot, so the light midpoint still reads on the basemap
-TRACK = [102, 102, 102]         # neutral track line
+OLD_TO_NEW = ["#84b9f3", "#338ced", "#1b64be", "#0f4a96"]   # track line by time: light blue = older -> dark = newer
 
 NAV_STATUS = {0: "under way (engine)", 1: "at anchor", 2: "not under command", 3: "restricted manoeuvrability",
               4: "constrained by draught", 5: "moored", 6: "aground", 7: "fishing", 8: "under way (sail)",
@@ -261,25 +262,35 @@ def _stops(speed_range: tuple[float, float], center_kn: float | None) -> list[fl
     return [lo + (mid - lo) * i / k for i in range(k)] + [mid + (hi - mid) * i / k for i in range(k + 1)]
 
 
-def speed_color(sog, speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None) -> list[int] | None:
-    """[r, g, b] for a speed in knots (clipped to the range), or None when there is no speed."""
-    sog = _num(sog)
-    if sog is None:
-        return None
-    xs, cs = _stops(speed_range, center_kn), [_rgb(c) for c in SLOW_TO_FAST]
-    if sog <= xs[0]:
+def _interp(x: float, xs: list[float], hexes: list[str]) -> list[int]:
+    """[r, g, b] at x along colour stops (hexes at xs), clipped at both ends."""
+    cs = [_rgb(c) for c in hexes]
+    if x <= xs[0]:
         return cs[0]
     for x0, x1, c0, c1 in zip(xs, xs[1:], cs, cs[1:]):
-        if sog <= x1:
-            f = (sog - x0) / (x1 - x0)
+        if x <= x1:
+            f = (x - x0) / (x1 - x0)
             return [round(a + (b - a) * f) for a, b in zip(c0, c1)]
     return cs[-1]
 
 
+def speed_color(sog, speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None) -> list[int] | None:
+    """[r, g, b] for a speed in knots (clipped to the range), or None when there is no speed."""
+    sog = _num(sog)
+    return None if sog is None else _interp(sog, _stops(speed_range, center_kn), SLOW_TO_FAST)
+
+
+def time_color(frac: float) -> list[int]:
+    """[r, g, b] for a place along the track in time: 0 = oldest (light blue) -> 1 = newest (dark blue)."""
+    k = len(OLD_TO_NEW) - 1
+    return _interp(min(max(frac, 0.0), 1.0), [i / k for i in range(k + 1)], OLD_TO_NEW)
+
+
 def legend_html(speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None,
-                hollow: bool = False) -> str:
-    """The speed legend: gradient bar with the range ends and the neutral speed. Inherits the text colour, so it
-    reads in light and dark themes. Show with st.markdown(..., unsafe_allow_html=True)."""
+                hollow: bool = False, time_range: tuple | None = None) -> str:
+    """The speed legend: gradient bar with the range ends and the neutral speed; with time_range (first, last
+    position time) also the track line's older -> newer bar. Inherits the text colour, so it reads in light and
+    dark themes. Show with st.markdown(..., unsafe_allow_html=True)."""
     xs = _stops(speed_range, center_kn)
     lo, hi, mid = xs[0], xs[-1], xs[len(xs) // 2]
     pos = [100 * (x - lo) / (hi - lo) for x in xs]
@@ -295,7 +306,20 @@ def legend_html(speed_range: tuple[float, float] = (0, 20), center_kn: float | N
             f'<span style="opacity:.75">faster</span>{hollow_note}</div>'
             f'<div style="height:10px;border-radius:2px;margin:4px 6px 0;background:linear-gradient(to right, '
             f'{gradient});box-shadow:inset 0 0 0 1px rgba(128,128,128,.35)"></div>'
-            f'<div style="position:relative;height:1.3em;margin:2px 6px 0;opacity:.75">{ticks}</div></div>')
+            f'<div style="position:relative;height:1.3em;margin:2px 6px 0;opacity:.75">{ticks}</div>'
+            f'{_time_legend(time_range)}</div>')
+
+
+def _time_legend(time_range: tuple | None) -> str:
+    t0, t1 = (_as_time(t) for t in (time_range or (None, None)))
+    if not (t0 and t1):
+        return ""
+    return (f'<div style="margin-top:6px"><span style="opacity:.75">Track line: older</span> ◀ ▶ '
+            f'<span style="opacity:.75">newer</span></div>'
+            f'<div style="height:6px;border-radius:2px;margin:4px 6px 0;'
+            f'background:linear-gradient(to right, {", ".join(OLD_TO_NEW)})"></div>'
+            f'<div style="display:flex;justify-content:space-between;margin-top:2px;opacity:.75">'
+            f'<span>{_fmt_time(t0)}</span><span>{_fmt_time(t1)}</span></div>')
 
 
 def credits(*sources: dict) -> str:
@@ -411,8 +435,9 @@ def _arrow_icon(rgb: list[int]) -> dict:
 def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | None = None,
                speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None, gap_hours: float = 2,
                map_style=None, width_px: int = 900, height_px: int = 500):
-    """pydeck Deck: positions coloured by speed (sog, knots), joined by a thin line within each heard stretch
-    (fainter across gaps longer than gap_hours or 3 sampling intervals), and the vessel's last known position as
+    """pydeck Deck: positions coloured by speed (sog, knots), joined in time order by a line coloured by time
+    (light blue = older -> dark blue = newer, so you see which point came before which; fainter and thinner
+    across gaps longer than gap_hours or 3 sampling intervals), and the vessel's last known position as
     an arrow along its heading (or course), labelled with its name. `points` are dicts with lat, lon and
     optionally sog, time, cog, heading, nav_status, new_stretch: vessel_track()'s output or your own rows.
     Each point's tooltip shows its next port and ETA: the row's own destination / eta when it has them (e.g. your
@@ -426,6 +451,8 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
     if not points and vessel.get("lat") is None:
         raise ValueError("Nothing to map: no positions and no last known position.")
     color = lambda sog: speed_color(sog, speed_range, center_kn)  # noqa: E731
+    if points and all(p.get("time") for p in points):   # the line runs oldest -> newest
+        points.sort(key=lambda p: p["time"])
 
     lons = _unwrap([p["lon"] for p in points])
     for p, lon in zip(points, lons):
@@ -433,30 +460,37 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
     if vessel.get("lon") is not None and lons:   # last position on the same side of the antimeridian
         vessel["lon"] = _unwrap([lons[-1], vessel["lon"]])[1]
 
-    # track lines: one path per heard stretch, a faint leg across each gap
+    # track line, leg by leg, coloured by time (place in the time span; position order if times are missing).
+    # Drawn over the dots, so it stays visible where they crowd; a leg across a gap (vessel not heard) is
+    # fainter, thinner and drawn under them, with its own tooltip.
     gap_s = max(gap_hours * 3600, 3 * float(info.get("interval") or 0))
-    stretches, gaps, cur = [], [], []
-    for i, p in enumerate(points):
-        if i:
-            a = points[i - 1]
-            dt = (p["time"] - a["time"]).total_seconds() if a.get("time") and p.get("time") else 0
-            if p.get("new_stretch") or dt > gap_s:
-                stretches.append(cur)
-                gaps.append({"path": [[a["lon"], a["lat"]], [p["lon"], p["lat"]]], "title": "Not heard",
-                             "body": f"for {dt / 3600:.1f} h" if dt else ""})
-                cur = []
-        cur.append([p["lon"], p["lat"]])
-    stretches.append(cur)
+    ts = [p.get("time") for p in points]
+    if len(points) > 1 and all(ts) and ts[-1] > ts[0]:
+        fracs = [(t - ts[0]).total_seconds() / (ts[-1] - ts[0]).total_seconds() for t in ts]
+    else:
+        fracs = [i / max(len(points) - 1, 1) for i in range(len(points))]
+    legs, gaps = [], []
+    for i in range(1, len(points)):
+        a, b = points[i - 1], points[i]
+        dt = (b["time"] - a["time"]).total_seconds() if a.get("time") and b.get("time") else 0
+        rgb = time_color((fracs[i - 1] + fracs[i]) / 2)
+        path = [[a["lon"], a["lat"]], [b["lon"], b["lat"]]]
+        if b.get("new_stretch") or dt > gap_s:
+            gaps.append({"path": path, "color": rgb + [120],
+                         "title": f"Not heard for {dt / 3600:.1f} h" if dt else "Not heard",
+                         "body": f"{_fmt_time(a['time'])} → {_fmt_time(b['time'])}" if dt else ""})
+        else:
+            legs.append({"path": path, "color": rgb + [235]})
     name = vessel.get("name") or "Vessel"
-    paths = [{"path": s, "title": name, "body": "track"} for s in stretches if len(s) > 1]
 
     # positions; next port / ETA from the row itself, else the vessel's latest static report
     latest = _voyage(vessel.get("destination"), vessel.get("eta"))
     dots = []
-    for p in points:
+    for n, p in enumerate(points, 1):
         rgb = color(p.get("sog"))
         own = _voyage(p.get("destination"), p.get("eta"))
-        body = [f"{p['sog']:.1f} kn" if p.get("sog") is not None else "speed not reported",
+        body = [f"position {n} of {len(points)}",
+                f"{p['sog']:.1f} kn" if p.get("sog") is not None else "speed not reported",
                 f"course {p['cog']:.0f}°" if p.get("cog") is not None else "",
                 str(p["nav_status"]) if p.get("nav_status") is not None else "",
                 own or (f"{latest} (latest report)" if latest else "")]
@@ -465,12 +499,14 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
                      "body": "\n".join(x for x in body if x)})
 
     layers = [
-        pdk.Layer("PathLayer", gaps, get_path="path", get_color=TRACK + [90], width_min_pixels=1, pickable=True),
-        pdk.Layer("PathLayer", paths, get_path="path", get_color=TRACK + [170], width_min_pixels=2,
-                  pickable=True),
+        pdk.Layer("PathLayer", gaps, get_path="path", get_color="color", width_min_pixels=1.5,
+                  width_max_pixels=1.5, cap_rounded=True, pickable=True),
         pdk.Layer("ScatterplotLayer", dots, get_position="[lon, lat]", get_fill_color="fill",
                   get_line_color=OUTLINE + [200], stroked=True, filled=True, line_width_min_pixels=1,
                   get_radius=1, radius_min_pixels=5, radius_max_pixels=5, pickable=True),
+        # not pickable: hovering finds the dot under the line
+        pdk.Layer("PathLayer", legs, get_path="path", get_color="color", width_min_pixels=2,
+                  width_max_pixels=2, cap_rounded=True, joint_rounded=True, pickable=False),
     ]
 
     # last known position: halo, arrow along heading/course (circle if neither is known), name label
@@ -560,7 +596,8 @@ def st_vessel_map(mmsi=None, imo=None, name: str | None = None, *, days: float =
                       height_px=height, **deck_kwargs)
     st.pydeck_chart(deck, height=height, key=key)
     hollow = any(_num(p.get("sog")) is None for p in points)
-    st.markdown(legend_html(speed_range, center_kn, hollow), unsafe_allow_html=True)
+    span = (points[0].get("time"), points[-1].get("time")) if len(points) > 1 else None
+    st.markdown(legend_html(speed_range, center_kn, hollow, time_range=span), unsafe_allow_html=True)
     st.caption(credits(vessel, info))
     return {**vessel, "points": points, "track_info": info}
 
