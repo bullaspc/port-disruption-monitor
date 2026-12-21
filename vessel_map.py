@@ -346,6 +346,27 @@ def _fmt_time(t: datetime | None) -> str:
     return t.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if t else "?"
 
 
+def _text(v) -> str | None:
+    """Stripped text; None, NaN and blanks -> None."""
+    if v is None or (isinstance(v, float) and v != v):
+        return None
+    return str(v).strip() or None
+
+
+def _fmt_eta(v) -> str | None:
+    """AIS ETA: the API's 'MM-DD HH:MM' (UTC, no year) as reported, or a datetime from your own rows."""
+    if isinstance(v, datetime):   # pandas Timestamp too; NaT -> None
+        t = _as_time(v)
+        return _fmt_time(t) if t else None
+    return f"{_text(v)} UTC" if _text(v) else None
+
+
+def _voyage(dest, eta) -> str:
+    """'Next port: X · ETA Y', or '' when neither is known."""
+    dest, eta = _text(dest), _fmt_eta(eta)
+    return " · ".join(x for x in (f"Next port: {dest}" if dest else "", f"ETA {eta}" if eta else "") if x)
+
+
 def _fmt_age(t: datetime | None) -> str:
     if not t:
         return ""
@@ -394,8 +415,10 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
     (fainter across gaps longer than gap_hours or 3 sampling intervals), and the vessel's last known position as
     an arrow along its heading (or course), labelled with its name. `points` are dicts with lat, lon and
     optionally sog, time, cog, heading, nav_status, new_stretch: vessel_track()'s output or your own rows.
-    map_style=None lets Streamlit pick its light/dark basemap. Show with st.pydeck_chart(deck, height=...),
-    together with legend_html() and credits()."""
+    Each point's tooltip shows its next port and ETA: the row's own destination / eta when it has them (e.g. your
+    AIS table with static data joined), else the vessel's latest report, marked as such, because the Open Waters
+    track carries no voyage data per position. map_style=None lets Streamlit pick its light/dark basemap.
+    Show with st.pydeck_chart(deck, height=...), together with legend_html() and credits()."""
     import pydeck as pdk
 
     vessel, info = _clean(vessel or {}), info or {}
@@ -427,13 +450,16 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
     name = vessel.get("name") or "Vessel"
     paths = [{"path": s, "title": name, "body": "track"} for s in stretches if len(s) > 1]
 
-    # positions
+    # positions; next port / ETA from the row itself, else the vessel's latest static report
+    latest = _voyage(vessel.get("destination"), vessel.get("eta"))
     dots = []
     for p in points:
         rgb = color(p.get("sog"))
+        own = _voyage(p.get("destination"), p.get("eta"))
         body = [f"{p['sog']:.1f} kn" if p.get("sog") is not None else "speed not reported",
                 f"course {p['cog']:.0f}°" if p.get("cog") is not None else "",
-                str(p["nav_status"]) if p.get("nav_status") is not None else ""]
+                str(p["nav_status"]) if p.get("nav_status") is not None else "",
+                own or (f"{latest} (latest report)" if latest else "")]
         dots.append({"lon": p["lon"], "lat": p["lat"], "fill": (rgb + [240]) if rgb else [255, 255, 255, 0],
                      "title": _fmt_time(p.get("time")) if p.get("time") else "Position",
                      "body": "\n".join(x for x in body if x)})
@@ -457,8 +483,8 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
                 ("Type", part.get("ship_type")),
                 ("Speed", f"{sog:.1f} kn" if sog is not None else "not reported"),
                 ("Course", f"{vessel['cog']:.0f}°" if vessel.get("cog") is not None else None),
-                ("Status", vessel.get("nav_status_text")), ("Destination", vessel.get("destination")),
-                ("ETA", vessel.get("eta")),
+                ("Status", vessel.get("nav_status_text")), ("Next port", _text(vessel.get("destination"))),
+                ("ETA", _fmt_eta(vessel.get("eta"))),
                 ("Last heard", f"{_fmt_time(vessel.get('seen'))} ({_fmt_age(vessel.get('seen'))})"
                  if vessel.get("seen") else None)]
         body = "\n".join(f"{k}: {v}" for k, v in rows if v not in (None, ""))
