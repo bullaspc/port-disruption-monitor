@@ -1,0 +1,553 @@
+"""Streamlit map of a vessel's last known position and recent track, coloured by speed: purple = slow, green = fast.
+
+Single-file helper over the Open Waters AIS API (https://openwaters.io/api/ais/). Copy it into any Streamlit
+project. Find the vessel by MMSI, IMO or name, fetch its track, and draw it with pydeck (ships with Streamlit):
+
+    from vessel_map import st_vessel_map
+    st_vessel_map(name="EVER GIVEN", days=7)        # or mmsi=636026627, or imo=9811000, name="EVER GIVEN"
+
+That draws the map, the speed legend and the required source credits, and caches the AIS answers (cache_ttl
+seconds) so reruns do not hit the API's rate limits. Demo page: streamlit run vessel_map.py
+
+Building blocks for your own layout: find_vessel() / search_vessels() / vessel_track() return plain dicts
+(pd.DataFrame(points) gives a table); track_deck() makes the pydeck Deck from any positions you already have
+(e.g. from BigQuery: df.to_dict("records") with lat, lon and optionally sog in knots, time, cog, heading,
+nav_status); legend_html() and credits() give the legend and the credit line to show next to it.
+
+Colour: diverging purple -> neutral gray -> green over speed_range (default 0-20 kn), the gray at center_kn
+(default the middle of the range, 10 kn). Faster than the range is darkest green. A hollow dot is a position with
+no speed reported. A faint thin line joins positions across a coverage gap (vessel not heard for a while).
+
+IMO: looking a vessel up by IMO alone needs an Open Waters feeder or partner token. Without one, pass the name
+as well (imo=..., name=...): the name search is then filtered by IMO, which every tier can see.
+
+Needs: requests, streamlit (pydeck comes with it).
+Environment (optional): OPENWATERS_TOKEN = personal token from https://openwaters.io/ais/token (higher limits),
+OPENWATERS_CONTACT = URL or e-mail for the User-Agent the API asks for.
+Data: free for personal, non-commercial use; the source credit lines must be shown wherever the data is
+(st_vessel_map does this). A supplement to onboard AIS: not for navigation.
+"""
+from __future__ import annotations
+
+import base64
+import logging
+import math
+import os
+import re
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+log = logging.getLogger(__name__)
+
+API = "https://ais.openwaters.io/v1/vessels"
+USER_AGENT = "vessel-map-helper/1.0"
+MAX_TRACK_DAYS = 366
+# sampling intervals, finest first: a track takes the finest that stays under ~1,000 positions (the anonymous /
+# personal-token cap): 1 day -> 2 min, 7 days -> 15 min, 30 days -> 1 h, 366 days -> 12 h
+INTERVALS = [("2m", 120), ("5m", 300), ("10m", 600), ("15m", 900), ("30m", 1800), ("1h", 3600), ("2h", 7200),
+             ("3h", 10800), ("6h", 21600), ("12h", 43200)]
+
+# Diverging slow -> fast: purple arm, neutral gray midpoint, green arm (ColorBrewer PRGn, 4 steps per arm)
+SLOW_TO_FAST = ["#762a83", "#9970ab", "#c2a5cf", "#e7d4e8", "#efefef", "#d9f0d3", "#a6dba0", "#5aae61", "#1b7837"]
+OUTLINE = [25, 25, 25]          # ring around every dot, so the light midpoint still reads on the basemap
+TRACK = [102, 102, 102]         # neutral track line
+
+NAV_STATUS = {0: "under way (engine)", 1: "at anchor", 2: "not under command", 3: "restricted manoeuvrability",
+              4: "constrained by draught", 5: "moored", 6: "aground", 7: "fishing", 8: "under way (sail)",
+              14: "AIS-SART", 15: "not defined"}
+
+
+class AISError(RuntimeError):
+    """Open Waters refused or failed a request; the message says why (a rate limit says how long to wait)."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+# ------------------------------------------------------------------------------------------------ API
+def _headers() -> dict:
+    contact = os.getenv("OPENWATERS_CONTACT", "").strip()
+    token = os.getenv("OPENWATERS_TOKEN", "").strip()
+    h = {"User-Agent": USER_AGENT + (f" ({contact})" if contact else "")}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    return h
+
+
+def _get(path: str = "", params: dict | None = None, timeout: int = 30) -> dict | None:
+    """JSON answer; None for 404 (never heard). Raises AISError on a refusal. Never retries a 429: the
+    penalty grows with each repeat."""
+    r = requests.get(API + path, params=params, headers=_headers(), timeout=timeout)
+    if r.status_code == 404:
+        return None
+    if r.status_code == 429:
+        wait = r.headers.get("Retry-After")
+        raise AISError(f"Open Waters rate limit reached: try again in {wait + ' s' if wait else 'a minute'}.", 429)
+    if r.status_code >= 400:
+        raise AISError(f"Open Waters answered {r.status_code}: {(r.text or '').strip()[:300]}", r.status_code)
+    return r.json()   # 300 (an IMO several MMSIs report) also lands here: a list of candidates
+
+
+def _mmsi(value) -> str:
+    """Nine digits, zero-padded (seven digits would be read as an IMO number)."""
+    s = str(value).strip()
+    s = s[:-2] if s.endswith(".0") else s
+    if not s.isdigit() or len(s) > 9:
+        raise ValueError(f"Not an MMSI: {value!r}")
+    return s.zfill(9)
+
+
+def _imo(value) -> str:
+    """Seven digits with a valid check digit; 'IMO 9811000' and 9811000.0 are accepted."""
+    s = re.sub(r"(?i)^\s*imo\s*", "", str(value)).strip()
+    s = s[:-2] if s.endswith(".0") else s
+    if not (len(s) == 7 and s.isdigit()) or sum(int(d) * (7 - i) for i, d in enumerate(s[:6])) % 10 != int(s[6]):
+        raise ValueError(f"Not a valid IMO number: {value!r}")
+    return s
+
+
+def _time(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _iso(t: datetime) -> str:
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _vessel(feature: dict, attribution: dict | None = None) -> dict:
+    """Flat dict: the API's properties, plus lat/lon, `seen` as a datetime, nav status as text, credits."""
+    v = dict(feature.get("properties") or {})
+    coords = (feature.get("geometry") or {}).get("coordinates") or [None, None]
+    v["lon"], v["lat"] = coords[0], coords[1]
+    v["seen"] = _time(v.get("seen"))
+    v["nav_status_text"] = NAV_STATUS.get(v.get("nav_status"))
+    v["name"] = (v.get("name") or "").strip()
+    v["attribution"] = attribution or feature.get("attribution") or {}
+    return v
+
+
+def search_vessels(name: str) -> list[dict]:
+    """Vessels whose name starts with `name` (case-insensitive), most recently heard first, at most 50."""
+    q = (name or "").strip()
+    if len(q) < 2:
+        raise ValueError("Give at least 2 characters of the name.")
+    data = _get(params={"q": q, "kind": "vessel"}) or {}
+    return [_vessel(f, data.get("attribution")) for f in data.get("features", [])]
+
+
+def vessel_details(mmsi) -> dict | None:
+    """Last known state of one vessel however long ago it was heard, with registered `particulars` when an
+    enrichment source knows it. None if the network never heard the MMSI."""
+    data = _get(f"/{_mmsi(mmsi)}")
+    return None if data is None else _vessel(data)
+
+
+def _pick(candidates: list[dict], label: str) -> dict:
+    """Full details of the most recently heard candidate; the others go in its `other_matches`, so the caller
+    can pass mmsi= to choose another."""
+    candidates = sorted(candidates, key=lambda v: v["seen"] or datetime.min.replace(tzinfo=timezone.utc),
+                        reverse=True)
+    best = vessel_details(candidates[0]["mmsi"]) or candidates[0]
+    best["other_matches"] = [{k: v.get(k) for k in ("mmsi", "name", "imo", "flag", "seen")} for v in candidates[1:]]
+    if best["other_matches"]:
+        log.warning("%d vessels match %s; using MMSI %s (most recently heard). Others: %s", len(candidates), label,
+                    best["mmsi"], ", ".join(str(v["mmsi"]) for v in best["other_matches"]))
+    return best
+
+
+def find_vessel(mmsi=None, imo=None, name: str | None = None) -> dict:
+    """One vessel's last known state, found by MMSI, IMO or name (first given wins, in that order).
+
+    Name: exact (case-insensitive) matches first, else name-prefix matches; the most recently heard is used and
+    the others are listed in `other_matches`. IMO + name: the name search filtered by IMO (works without a
+    token). IMO alone: needs a feeder or partner token in OPENWATERS_TOKEN.
+    """
+    if mmsi is not None and str(mmsi).strip():
+        v = vessel_details(mmsi)
+        if v is None:
+            raise AISError(f"Open Waters has never heard MMSI {_mmsi(mmsi)}.", 404)
+        return v
+
+    if imo is not None and str(imo).strip():
+        want = _imo(imo)
+        if name:
+            hits = [v for v in search_vessels(name) if str(v.get("imo") or "") == want]
+            if not hits:
+                raise AISError(f"No vessel named like {name!r} reports IMO {want}.", 404)
+            return _pick(hits, f"IMO {want}")
+        try:
+            data = _get(f"/{want}")   # seven digits are read as an IMO number
+        except AISError as e:
+            if e.status in (401, 403):
+                raise AISError("Looking a vessel up by IMO alone needs an Open Waters feeder or partner token "
+                               "(OPENWATERS_TOKEN). Without one, pass the name too: imo=..., name=... filters "
+                               "the name search by IMO.", e.status) from e
+            raise
+        if data is None:
+            raise AISError(f"No vessel reports IMO {want}.", 404)
+        if data.get("features"):   # 300: several MMSIs report this IMO
+            return _pick([_vessel(f) for f in data["features"]], f"IMO {want}")
+        return _vessel(data)
+
+    if name and name.strip():
+        hits = search_vessels(name)
+        key = " ".join(name.split()).casefold()
+        exact = [v for v in hits if " ".join(v["name"].split()).casefold() == key]
+        if not (exact or hits):
+            raise AISError(f"No vessel named like {name!r}.", 404)
+        return _pick(exact or hits, repr(name))
+
+    raise ValueError("Give mmsi, imo or name.")
+
+
+def _pick_interval(span: timedelta, max_points: int = 950) -> str:
+    secs = span.total_seconds()
+    return next((label for label, s in INTERVALS if secs / s <= max_points), INTERVALS[-1][0])
+
+
+def vessel_track(mmsi, days: float = 7, start: datetime | None = None, end: datetime | None = None,
+                 interval: str | None = None) -> tuple[list[dict], dict]:
+    """(positions oldest first, info). Covers `days` before `end` (default now), or start..end; at most 366 days.
+    Each position: time, lat, lon, sog (kn), cog, heading, nav_status, new_stretch (True where the vessel was
+    heard again after going unheard). info: from, to, interval (s), points, truncated, attribution.
+    `interval` (e.g. '15m') defaults to the finest that keeps the track under ~1,000 positions."""
+    end = end or datetime.now(timezone.utc)
+    start = start or end - timedelta(days=days)
+    start = max(start, end - timedelta(days=MAX_TRACK_DAYS))
+    params = {"from": _iso(start), "to": _iso(end), "interval": interval or _pick_interval(end - start)}
+    data = _get(f"/{_mmsi(mmsi)}/track", params)
+    if not data or not data.get("geometry"):
+        return [], {"attribution": (data or {}).get("attribution") or {}}
+    g, p = data["geometry"], data.get("properties") or {}
+    coords = [g["coordinates"]] if g.get("type") == "Point" else g.get("coordinates") or []
+    n = len(coords)
+
+    def col(key):
+        return (list(p.get(key) or []) + [None] * n)[:n]
+
+    breaks = set(p.get("breaks") or [])
+    points = [{"time": _time(t), "lat": c[1], "lon": c[0], "sog": s, "cog": cg, "heading": h,
+               "nav_status": NAV_STATUS.get(ns, ns), "new_stretch": i in breaks and i > 0}
+              for i, (c, t, s, cg, h, ns) in enumerate(zip(coords, col("times"), col("sog"), col("cog"),
+                                                          col("heading"), col("nav_status")))]
+    info = {k: p.get(k) for k in ("from", "to", "interval", "points", "truncated")}
+    info["attribution"] = data.get("attribution") or {}
+    if info.get("truncated"):
+        log.warning("Track truncated at %s positions (newest kept); pass a coarser interval or a shorter range.", n)
+    return points, info
+
+
+# ------------------------------------------------------------------------------------------------ colour
+def _rgb(hex_color: str) -> list[int]:
+    return [int(hex_color[i:i + 2], 16) for i in (1, 3, 5)]
+
+
+def _stops(speed_range: tuple[float, float], center_kn: float | None) -> list[float]:
+    """Speed at each SLOW_TO_FAST colour: equal steps on each arm, the gray at center_kn."""
+    lo, hi = map(float, speed_range)
+    mid = (lo + hi) / 2 if center_kn is None else float(center_kn)
+    if not lo < mid < hi:
+        raise ValueError(f"center_kn must lie inside speed_range {speed_range}")
+    k = len(SLOW_TO_FAST) // 2
+    return [lo + (mid - lo) * i / k for i in range(k)] + [mid + (hi - mid) * i / k for i in range(k + 1)]
+
+
+def speed_color(sog, speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None) -> list[int] | None:
+    """[r, g, b] for a speed in knots (clipped to the range), or None when there is no speed."""
+    sog = _num(sog)
+    if sog is None:
+        return None
+    xs, cs = _stops(speed_range, center_kn), [_rgb(c) for c in SLOW_TO_FAST]
+    if sog <= xs[0]:
+        return cs[0]
+    for x0, x1, c0, c1 in zip(xs, xs[1:], cs, cs[1:]):
+        if sog <= x1:
+            f = (sog - x0) / (x1 - x0)
+            return [round(a + (b - a) * f) for a, b in zip(c0, c1)]
+    return cs[-1]
+
+
+def legend_html(speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None,
+                hollow: bool = False) -> str:
+    """The speed legend: gradient bar with the range ends and the neutral speed. Inherits the text colour, so it
+    reads in light and dark themes. Show with st.markdown(..., unsafe_allow_html=True)."""
+    xs = _stops(speed_range, center_kn)
+    lo, hi, mid = xs[0], xs[-1], xs[len(xs) // 2]
+    pos = [100 * (x - lo) / (hi - lo) for x in xs]
+    gradient = ", ".join(f"{c} {p:.1f}%" for c, p in zip(SLOW_TO_FAST, pos))
+    ticks = "".join(f'<span style="position:absolute;left:{100 * (x - lo) / (hi - lo):.1f}%;'
+                    f'transform:translateX(-50%)">{label}</span>'
+                    for x, label in ((lo, f"{lo:g}"), (mid, f"{mid:g}"), (hi, f"{hi:g}+")))
+    hollow_note = ('<span style="margin-left:16px;white-space:nowrap"><span style="display:inline-block;width:9px;'
+                   'height:9px;border:1.5px solid currentColor;border-radius:50%;vertical-align:-1px"></span>'
+                   ' no speed reported</span>') if hollow else ""
+    return (f'<div style="font-size:0.8rem;max-width:420px;margin:4px 0 2px">'
+            f'<div><span style="opacity:.75">Speed over ground (kn): slower</span> ◀ ▶ '
+            f'<span style="opacity:.75">faster</span>{hollow_note}</div>'
+            f'<div style="height:10px;border-radius:2px;margin:4px 6px 0;background:linear-gradient(to right, '
+            f'{gradient});box-shadow:inset 0 0 0 1px rgba(128,128,128,.35)"></div>'
+            f'<div style="position:relative;height:1.3em;margin:2px 6px 0;opacity:.75">{ticks}</div></div>')
+
+
+def credits(*sources: dict) -> str:
+    """Plain-text credit line from the `attribution` of vessels/tracks (or the dicts themselves): it must be
+    shown wherever the data is."""
+    pieces: list[str] = []
+    for s in sources:
+        attribution = (s or {}).get("attribution", s) or {}
+        for line in attribution.values():
+            if not isinstance(line, str):
+                continue
+            for piece in re.split(r"\.\s+", line.strip().rstrip(".")):
+                if piece and piece not in pieces:
+                    pieces.append(piece)
+    return "AIS: " + " · ".join(pieces or ["Open Waters AIS (https://openwaters.io/ais/)"]) + ". Not for navigation."
+
+
+# ------------------------------------------------------------------------------------------------ map
+def _num(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if f != f else f   # NaN -> None
+
+
+def _as_time(v) -> datetime | None:
+    """datetime / pandas Timestamp / ISO string -> aware UTC datetime; NaT, None or junk -> None."""
+    if isinstance(v, str):
+        v = _time(v)
+    if not isinstance(v, datetime) or v != v:   # NaT != NaT
+        return None
+    return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v
+
+
+def _clean(row: dict) -> dict:
+    """Numbers as floats (NaN -> None) and times as aware datetimes, so DataFrame rows work too."""
+    out = dict(row)
+    for k in ("lat", "lon", "sog", "cog", "heading"):
+        out[k] = _num(row.get(k))
+    for k in ("time", "seen"):
+        if k in row:
+            out[k] = _as_time(row[k])
+    return out
+
+
+def _fmt_time(t: datetime | None) -> str:
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if t else "?"
+
+
+def _fmt_age(t: datetime | None) -> str:
+    if not t:
+        return ""
+    mins = max(0, int((datetime.now(timezone.utc) - t).total_seconds() // 60))
+    d, h, m = mins // 1440, mins % 1440 // 60, mins % 60
+    return f"{d} d {h} h ago" if d else f"{h} h {m} min ago" if h else f"{m} min ago"
+
+
+def _unwrap(lons: list[float]) -> list[float]:
+    """Keep a track that crosses the antimeridian continuous."""
+    out: list[float] = []
+    for lon in lons:
+        if out:
+            while lon - out[-1] > 180:
+                lon -= 360
+            while lon - out[-1] < -180:
+                lon += 360
+        out.append(lon)
+    return out
+
+
+def fit_view(lats, lons, width_px: int = 900, height_px: int = 500) -> tuple[float, float, float]:
+    """(lat, lon, zoom) that frames the points on a deck.gl map of about this size (512 px world at zoom 0)."""
+    if not lats:
+        return 0.0, 0.0, 1.0
+    lat0, lat1, lon0, lon1 = min(lats), max(lats), min(lons), max(lons)
+    span_lon = max(lon1 - lon0, 0.05)
+    span_lat = max(lat1 - lat0, 0.05) / max(math.cos(math.radians((lat0 + lat1) / 2)), 0.2)   # mercator stretch
+    zoom = min(math.log2(360 * width_px / (512 * span_lon)), math.log2(360 * height_px / (512 * span_lat))) - 0.5
+    return (lat0 + lat1) / 2, (lon0 + lon1) / 2, max(1.0, min(zoom, 11.0))
+
+
+def _arrow_icon(rgb: list[int]) -> dict:
+    """IconLayer icon: an arrow pointing up (north), filled with the speed colour, dark outline."""
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="-16 -16 32 32">'
+           '<path d="M0,-13 L8,11 L0,6 L-8,11 Z" fill="rgb({},{},{})" stroke="#191919" stroke-width="2" '
+           'stroke-linejoin="round"/></svg>').format(*rgb)
+    return {"url": "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode(),
+            "width": 64, "height": 64, "anchorY": 32, "mask": False}
+
+
+def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | None = None,
+               speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None, gap_hours: float = 2,
+               map_style=None, width_px: int = 900, height_px: int = 500):
+    """pydeck Deck: positions coloured by speed (sog, knots), joined by a thin line within each heard stretch
+    (fainter across gaps longer than gap_hours or 3 sampling intervals), and the vessel's last known position as
+    an arrow along its heading (or course), labelled with its name. `points` are dicts with lat, lon and
+    optionally sog, time, cog, heading, nav_status, new_stretch: vessel_track()'s output or your own rows.
+    map_style=None lets Streamlit pick its light/dark basemap. Show with st.pydeck_chart(deck, height=...),
+    together with legend_html() and credits()."""
+    import pydeck as pdk
+
+    vessel, info = _clean(vessel or {}), info or {}
+    points = [q for q in map(_clean, points) if q["lat"] is not None and q["lon"] is not None]
+    if not points and vessel.get("lat") is None:
+        raise ValueError("Nothing to map: no positions and no last known position.")
+    color = lambda sog: speed_color(sog, speed_range, center_kn)  # noqa: E731
+
+    lons = _unwrap([p["lon"] for p in points])
+    for p, lon in zip(points, lons):
+        p["lon"] = lon
+    if vessel.get("lon") is not None and lons:   # last position on the same side of the antimeridian
+        vessel["lon"] = _unwrap([lons[-1], vessel["lon"]])[1]
+
+    # track lines: one path per heard stretch, a faint leg across each gap
+    gap_s = max(gap_hours * 3600, 3 * float(info.get("interval") or 0))
+    stretches, gaps, cur = [], [], []
+    for i, p in enumerate(points):
+        if i:
+            a = points[i - 1]
+            dt = (p["time"] - a["time"]).total_seconds() if a.get("time") and p.get("time") else 0
+            if p.get("new_stretch") or dt > gap_s:
+                stretches.append(cur)
+                gaps.append({"path": [[a["lon"], a["lat"]], [p["lon"], p["lat"]]], "title": "Not heard",
+                             "body": f"for {dt / 3600:.1f} h" if dt else ""})
+                cur = []
+        cur.append([p["lon"], p["lat"]])
+    stretches.append(cur)
+    name = vessel.get("name") or "Vessel"
+    paths = [{"path": s, "title": name, "body": "track"} for s in stretches if len(s) > 1]
+
+    # positions
+    dots = []
+    for p in points:
+        rgb = color(p.get("sog"))
+        body = [f"{p['sog']:.1f} kn" if p.get("sog") is not None else "speed not reported",
+                f"course {p['cog']:.0f}°" if p.get("cog") is not None else "",
+                str(p["nav_status"]) if p.get("nav_status") is not None else ""]
+        dots.append({"lon": p["lon"], "lat": p["lat"], "fill": (rgb + [240]) if rgb else [255, 255, 255, 0],
+                     "title": _fmt_time(p.get("time")) if p.get("time") else "Position",
+                     "body": "\n".join(x for x in body if x)})
+
+    layers = [
+        pdk.Layer("PathLayer", gaps, get_path="path", get_color=TRACK + [90], width_min_pixels=1, pickable=True),
+        pdk.Layer("PathLayer", paths, get_path="path", get_color=TRACK + [170], width_min_pixels=2,
+                  pickable=True),
+        pdk.Layer("ScatterplotLayer", dots, get_position="[lon, lat]", get_fill_color="fill",
+                  get_line_color=OUTLINE + [200], stroked=True, filled=True, line_width_min_pixels=1,
+                  get_radius=1, radius_min_pixels=5, radius_max_pixels=5, pickable=True),
+    ]
+
+    # last known position: halo, arrow along heading/course (circle if neither is known), name label
+    if vessel.get("lat") is not None:
+        sog = vessel.get("sog")
+        rgb = color(sog) or [255, 255, 255]
+        bearing = vessel.get("heading") if vessel.get("heading") is not None else vessel.get("cog")
+        part = vessel.get("particulars") or {}
+        rows = [("MMSI", vessel.get("mmsi")), ("IMO", vessel.get("imo")), ("Flag", vessel.get("flag")),
+                ("Type", part.get("ship_type")),
+                ("Speed", f"{sog:.1f} kn" if sog is not None else "not reported"),
+                ("Course", f"{vessel['cog']:.0f}°" if vessel.get("cog") is not None else None),
+                ("Status", vessel.get("nav_status_text")), ("Destination", vessel.get("destination")),
+                ("ETA", vessel.get("eta")),
+                ("Last heard", f"{_fmt_time(vessel.get('seen'))} ({_fmt_age(vessel.get('seen'))})"
+                 if vessel.get("seen") else None)]
+        body = "\n".join(f"{k}: {v}" for k, v in rows if v not in (None, ""))
+        here = [{"lon": vessel["lon"], "lat": vessel["lat"], "title": f"{name}: last known position",
+                 "body": body, "label": name,
+                 "angle": -float(bearing or 0), "icon": _arrow_icon(rgb), "fill": rgb + [255]}]
+        layers.append(pdk.Layer("ScatterplotLayer", here, get_position="[lon, lat]", get_fill_color=[255, 255, 255, 210],
+                                get_radius=1, radius_min_pixels=14, radius_max_pixels=14, pickable=True))
+        if bearing is not None:
+            layers.append(pdk.Layer("IconLayer", here, get_position="[lon, lat]", get_icon="icon", get_size=28,
+                                    size_units='"pixels"', get_angle="angle", pickable=True))
+        else:
+            layers.append(pdk.Layer("ScatterplotLayer", here, get_position="[lon, lat]", get_fill_color="fill",
+                                    get_line_color=OUTLINE + [255], stroked=True, line_width_min_pixels=2,
+                                    get_radius=1, radius_min_pixels=8, radius_max_pixels=8, pickable=True))
+        layers.append(pdk.Layer("TextLayer", here, get_position="[lon, lat]", get_text="label", get_size=13,
+                                font_weight='"bold"', font_family='"system-ui, Helvetica, Arial, sans-serif"',
+                                get_color=[25, 25, 25], get_pixel_offset=[0, -22],
+                                outline_width=3, outline_color=[255, 255, 255, 230],
+                                font_settings={"sdf": True}))
+
+    lats = [p["lat"] for p in points] + ([vessel["lat"]] if vessel.get("lat") is not None else [])
+    lons = [p["lon"] for p in points] + ([vessel["lon"]] if vessel.get("lon") is not None else [])
+    lat, lon, zoom = fit_view(lats, lons, width_px, height_px)
+    return pdk.Deck(layers=layers, map_style=map_style,
+                    initial_view_state=pdk.ViewState(latitude=lat, longitude=lon, zoom=zoom),
+                    # Streamlit escapes the values, so they are plain text; pre-line keeps their line breaks
+                    tooltip={"html": "<b>{title}</b><br/>{body}",
+                             "style": {"fontSize": "12px", "maxWidth": "320px", "whiteSpace": "pre-line"}})
+
+
+# ------------------------------------------------------------------------------------------------ Streamlit
+def _fetch(mmsi, imo, name, days, start=None, end=None):
+    vessel = find_vessel(mmsi=mmsi, imo=imo, name=name)
+    points, info = vessel_track(vessel["mmsi"], days=days, start=start, end=end) if (days or start) else ([], {})
+    return vessel, points, info
+
+
+def st_vessel_map(mmsi=None, imo=None, name: str | None = None, *, days: float = 7,
+                  start: datetime | None = None, end: datetime | None = None,
+                  speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None,
+                  height: int = 500, cache_ttl: int = 300, key: str | None = None, **deck_kwargs) -> dict | None:
+    """Draw a vessel's last known position and its track over the last `days` (or start..end) in Streamlit:
+    a one-line summary, the pydeck map, the speed legend and the source credits. days=0: last position only.
+    Find the vessel by mmsi, imo or name (see find_vessel). AIS answers are cached for cache_ttl seconds.
+    Returns the vessel dict (with `points` and `track_info` added), or None after showing an error.
+    Extra keywords go to track_deck (gap_hours, map_style)."""
+    import streamlit as st
+
+    fetch = st.cache_data(ttl=cache_ttl, show_spinner="Fetching AIS positions…")(_fetch)
+    try:
+        vessel, points, info = fetch(mmsi, imo, name, days, start, end)
+    except (AISError, ValueError, requests.RequestException) as e:
+        st.error(str(e))
+        return None
+
+    seen, sog = vessel.get("seen"), vessel.get("sog")
+    summary = [f"**{vessel.get('name') or '?'}**", f"MMSI {vessel.get('mmsi')}",
+               f"IMO {vessel['imo']}" if vessel.get("imo") else "",
+               f"last heard {_fmt_time(seen)} ({_fmt_age(seen)})" if seen else "never heard at a position",
+               f"{sog:.1f} kn" if sog is not None else "", vessel.get("nav_status_text") or "",
+               f"{len(points)} positions" if points else ("no positions in this period" if (days or start) else "")]
+    st.markdown(" · ".join(x for x in summary if x))
+    if vessel.get("other_matches"):
+        st.caption("Also matching (pass mmsi= to choose): " + ", ".join(
+            f"{m['mmsi']} {m.get('name') or ''} (last heard {_fmt_time(m.get('seen'))})"
+            for m in vessel["other_matches"][:5]))
+    if not points and vessel.get("lat") is None:
+        st.info("Open Waters has no position for this vessel in this period.")
+        return {**vessel, "points": points, "track_info": info}
+
+    deck = track_deck(points, vessel, info=info, speed_range=speed_range, center_kn=center_kn,
+                      height_px=height, **deck_kwargs)
+    st.pydeck_chart(deck, height=height, key=key)
+    hollow = any(_num(p.get("sog")) is None for p in points)
+    st.markdown(legend_html(speed_range, center_kn, hollow), unsafe_allow_html=True)
+    st.caption(credits(vessel, info))
+    return {**vessel, "points": points, "track_info": info}
+
+
+if __name__ == "__main__":   # demo page: streamlit run vessel_map.py
+    import streamlit as st
+
+    st.set_page_config(page_title="Vessel map", layout="wide")
+    st.title("Vessel position and track")
+    c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+    q_name = c1.text_input("Name", "EVER GIVEN")
+    q_mmsi = c2.text_input("MMSI")
+    q_imo = c3.text_input("IMO", help="Alone needs a feeder/partner token; with a name it filters the name search")
+    q_days = c4.number_input("Days of track", 0, 366, 7)
+    if q_name or q_mmsi or q_imo:
+        st_vessel_map(mmsi=q_mmsi or None, imo=q_imo or None, name=q_name or None, days=q_days)
