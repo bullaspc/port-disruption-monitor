@@ -85,8 +85,8 @@ confidence. This makes the output always parseable. The severity rubric is in `p
 ```
 run.py                 CLI
 app.py                 Streamlit entry point (page navigation)
-vessel_map.py          standalone, copy into any Streamlit app: st_vessel_map(mmsi= | imo= | name=) maps
-                       a vessel's position and track, purple (slow) to green (fast); demo: streamlit run vessel_map.py
+vessel_map.py          standalone, copy into any Streamlit app: st_vessel_map(mmsi= | imo= | name=, start=, end=)
+                       maps a vessel's position and track, purple (slow) to green (fast); demo: streamlit run vessel_map.py
 views/
   dashboard.py         dashboard page
   vessels.py           Vessel tracking page (search, track map, ports passed)

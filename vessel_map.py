@@ -3,8 +3,11 @@
 Single-file helper over the Open Waters AIS API (https://openwaters.io/api/ais/). Copy it into any Streamlit
 project. Find the vessel by MMSI, IMO or name, fetch its track, and draw it with pydeck (ships with Streamlit):
 
-    from vessel_map import st_vessel_map
+    from vessel_map import st_period, st_vessel_map
     st_vessel_map(name="EVER GIVEN", days=7)        # or mmsi=636026627, or imo=9811000, name="EVER GIVEN"
+    st_vessel_map(name="EVER GIVEN", start="2026-12-15", end="2026-12-18")     # a period, both days included
+    start, end = st_period()                        # start / finish pickers (date and time, UTC)
+    st_vessel_map(name="EVER GIVEN", start=start, end=end)
 
 That draws the map, the speed legend and the required source credits, and caches the AIS answers (cache_ttl
 seconds) so reruns do not hit the API's rate limits. Demo page: streamlit run vessel_map.py
@@ -35,7 +38,7 @@ import logging
 import math
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import requests
 
@@ -122,6 +125,38 @@ def _iso(t: datetime) -> str:
     if t.tzinfo is None:
         t = t.replace(tzinfo=timezone.utc)
     return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _moment(v, end_of_day: bool = False) -> datetime | None:
+    """date, datetime, pandas Timestamp or ISO text -> aware UTC datetime (no zone given = UTC). A plain date is
+    the whole day: 00:00 as a start, 23:59:59 as a finish."""
+    if v is None or v != v or v == "":   # NaT != NaT
+        return None
+    if isinstance(v, str):
+        text = v.strip()
+        try:
+            v = date.fromisoformat(text)
+        except ValueError:
+            v = _time(text)
+            if v is None:
+                raise ValueError(f"Not a date or time: {text!r} (use e.g. 2026-12-15 or 2026-12-15 14:30)") from None
+    if not isinstance(v, datetime):
+        v = datetime.combine(v, time(23, 59, 59) if end_of_day else time(0, 0))
+    return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)
+
+
+def track_period(start=None, end=None, days: float = 7) -> tuple[datetime, datetime]:
+    """(from, to) in UTC. No finish, or one in the future: now. No start: `days` before the finish. More than
+    MAX_TRACK_DAYS: the last MAX_TRACK_DAYS before the finish."""
+    now = datetime.now(timezone.utc)
+    t0, t1 = _moment(start), _moment(end, end_of_day=True) or now
+    if t0 and t0 >= t1:
+        raise ValueError(f"The start ({_fmt_time(t0)}) must be before the finish ({_fmt_time(t1)}).")
+    if t0 and t0 >= now:
+        raise ValueError(f"The start ({_fmt_time(t0)}) is in the future.")
+    t1 = min(t1, now)
+    t0 = t0 or t1 - timedelta(days=days)
+    return max(t0, t1 - timedelta(days=MAX_TRACK_DAYS)), t1
 
 
 def _vessel(feature: dict, attribution: dict | None = None) -> dict:
@@ -215,19 +250,18 @@ def _pick_interval(span: timedelta, max_points: int = 950) -> str:
     return next((label for label, s in INTERVALS if secs / s <= max_points), INTERVALS[-1][0])
 
 
-def vessel_track(mmsi, days: float = 7, start: datetime | None = None, end: datetime | None = None,
+def vessel_track(mmsi, days: float = 7, start=None, end=None,
                  interval: str | None = None) -> tuple[list[dict], dict]:
-    """(positions oldest first, info). Covers `days` before `end` (default now), or start..end; at most 366 days.
+    """(positions oldest first, info). Covers start..end (dates, datetimes or ISO text, UTC; a finish date counts
+    whole), or the `days` before `end` (default now) when there is no start; at most 366 days (see track_period).
     Each position: time, lat, lon, sog (kn), cog, heading, nav_status, new_stretch (True where the vessel was
     heard again after going unheard). info: from, to, interval (s), points, truncated, attribution.
     `interval` (e.g. '15m') defaults to the finest that keeps the track under ~1,000 positions."""
-    end = end or datetime.now(timezone.utc)
-    start = start or end - timedelta(days=days)
-    start = max(start, end - timedelta(days=MAX_TRACK_DAYS))
-    params = {"from": _iso(start), "to": _iso(end), "interval": interval or _pick_interval(end - start)}
+    t0, t1 = track_period(start, end, days)
+    params = {"from": _iso(t0), "to": _iso(t1), "interval": interval or _pick_interval(t1 - t0)}
     data = _get(f"/{_mmsi(mmsi)}/track", params)
     if not data or not data.get("geometry"):
-        return [], {"attribution": (data or {}).get("attribution") or {}}
+        return [], {"from": params["from"], "to": params["to"], "attribution": (data or {}).get("attribution") or {}}
     g, p = data["geometry"], data.get("properties") or {}
     coords = [g["coordinates"]] if g.get("type") == "Point" else g.get("coordinates") or []
     n = len(coords)
@@ -443,7 +477,8 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
     Each point's tooltip shows its next port and ETA: the row's own destination / eta when it has them (e.g. your
     AIS table with static data joined), else the vessel's latest report, marked as such, because the Open Waters
     track carries no voyage data per position. map_style=None lets Streamlit pick its light/dark basemap.
-    Show with st.pydeck_chart(deck, height=...), together with legend_html() and credits()."""
+    When info["to"] (the period's finish) is before the vessel was last heard, the arrow marks the last position in
+    the period instead. Show with st.pydeck_chart(deck, height=...), together with legend_html() and credits()."""
     import pydeck as pdk
 
     vessel, info = _clean(vessel or {}), info or {}
@@ -453,6 +488,11 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
     color = lambda sog: speed_color(sog, speed_range, center_kn)  # noqa: E731
     if points and all(p.get("time") for p in points):   # the line runs oldest -> newest
         points.sort(key=lambda p: p["time"])
+    until = _as_time(info.get("to"))
+    past = bool(points and until and vessel.get("seen") and vessel["seen"] > until)
+    if past:
+        vessel.update({k: points[-1].get(k) for k in ("lat", "lon", "sog", "cog", "heading")},
+                      seen=points[-1].get("time"), nav_status_text=points[-1].get("nav_status"))
 
     lons = _unwrap([p["lon"] for p in points])
     for p, lon in zip(points, lons):
@@ -515,16 +555,19 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
         rgb = color(sog) or [255, 255, 255]
         bearing = vessel.get("heading") if vessel.get("heading") is not None else vessel.get("cog")
         part = vessel.get("particulars") or {}
+        note = " (latest report)" if past else ""   # voyage data is today's, the position is not
+        dest, eta = _text(vessel.get("destination")), _fmt_eta(vessel.get("eta"))
         rows = [("MMSI", vessel.get("mmsi")), ("IMO", vessel.get("imo")), ("Flag", vessel.get("flag")),
                 ("Type", part.get("ship_type")),
                 ("Speed", f"{sog:.1f} kn" if sog is not None else "not reported"),
                 ("Course", f"{vessel['cog']:.0f}°" if vessel.get("cog") is not None else None),
-                ("Status", vessel.get("nav_status_text")), ("Next port", _text(vessel.get("destination"))),
-                ("ETA", _fmt_eta(vessel.get("eta"))),
-                ("Last heard", f"{_fmt_time(vessel.get('seen'))} ({_fmt_age(vessel.get('seen'))})"
+                ("Status", vessel.get("nav_status_text")), ("Next port", dest and dest + note),
+                ("ETA", eta and eta + note),
+                ("Heard" if past else "Last heard", f"{_fmt_time(vessel.get('seen'))} ({_fmt_age(vessel.get('seen'))})"
                  if vessel.get("seen") else None)]
         body = "\n".join(f"{k}: {v}" for k, v in rows if v not in (None, ""))
-        here = [{"lon": vessel["lon"], "lat": vessel["lat"], "title": f"{name}: last known position",
+        what = "last position in this period" if past else "last known position"
+        here = [{"lon": vessel["lon"], "lat": vessel["lat"], "title": f"{name}: {what}",
                  "body": body, "label": name,
                  "angle": -float(bearing or 0), "icon": _arrow_icon(rgb), "fill": rgb + [255]}]
         layers.append(pdk.Layer("ScatterplotLayer", here, get_position="[lon, lat]", get_fill_color=[255, 255, 255, 210],
@@ -553,18 +596,38 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
 
 
 # ------------------------------------------------------------------------------------------------ Streamlit
-def _fetch(mmsi, imo, name, days, start=None, end=None):
+def st_period(days: int = 7, key: str = "vessel_period") -> tuple[datetime, datetime]:
+    """Start and finish pickers (date and time, UTC), by default the last `days` days up to now. Returns
+    (start, end) for st_vessel_map or vessel_track."""
+    import streamlit as st
+
+    today = datetime.now(timezone.utc).date()
+    c = st.columns(4)
+    d0 = c[0].date_input("Start date (UTC)", today - timedelta(days=days), max_value=today, format="DD/MM/YYYY",
+                         key=f"{key}_start_date")
+    h0 = c[1].time_input("Start time (UTC)", time(0, 0), key=f"{key}_start_time")
+    d1 = c[2].date_input("Finish date (UTC)", today, max_value=today, format="DD/MM/YYYY", key=f"{key}_end_date",
+                         help=f"At most {MAX_TRACK_DAYS} days after the start. Longer periods are sampled more "
+                              "sparsely (about 1,000 positions).")
+    h1 = c[3].time_input("Finish time (UTC)", time(23, 59), key=f"{key}_end_time")
+    return datetime.combine(d0, h0, tzinfo=timezone.utc), datetime.combine(d1, h1, tzinfo=timezone.utc)
+
+
+def _fetch(mmsi, imo, name, days, start, end):
+    if start:
+        track_period(start, end)   # a bad period fails before any request
     vessel = find_vessel(mmsi=mmsi, imo=imo, name=name)
     points, info = vessel_track(vessel["mmsi"], days=days, start=start, end=end) if (days or start) else ([], {})
     return vessel, points, info
 
 
-def st_vessel_map(mmsi=None, imo=None, name: str | None = None, *, days: float = 7,
-                  start: datetime | None = None, end: datetime | None = None,
+def st_vessel_map(mmsi=None, imo=None, name: str | None = None, *, days: float = 7, start=None, end=None,
                   speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None,
                   height: int = 500, cache_ttl: int = 300, key: str | None = None, **deck_kwargs) -> dict | None:
-    """Draw a vessel's last known position and its track over the last `days` (or start..end) in Streamlit:
-    a one-line summary, the pydeck map, the speed legend and the source credits. days=0: last position only.
+    """Draw a vessel's last known position and its track in Streamlit: a one-line summary, the pydeck map, the
+    legends and the source credits. The track covers start..end (dates, datetimes or ISO text, UTC; a finish date
+    counts whole; no finish = now), else the last `days`. days=0 and no start: last position only. For a period
+    that finished before the vessel was last heard, the arrow marks its last position in that period.
     Find the vessel by mmsi, imo or name (see find_vessel). AIS answers are cached for cache_ttl seconds.
     Returns the vessel dict (with `points` and `track_info` added), or None after showing an error.
     Extra keywords go to track_deck (gap_hours, map_style)."""
@@ -588,9 +651,16 @@ def st_vessel_map(mmsi=None, imo=None, name: str | None = None, *, days: float =
         st.caption("Also matching (pass mmsi= to choose): " + ", ".join(
             f"{m['mmsi']} {m.get('name') or ''} (last heard {_fmt_time(m.get('seen'))})"
             for m in vessel["other_matches"][:5]))
+    t0, t1 = _as_time(info.get("from")), _as_time(info.get("to"))
+    if t0 and t1:
+        asked = _moment(start)
+        st.caption(f"Track period: {_fmt_time(t0)} → {_fmt_time(t1)}" + (
+            f" (a track covers at most {MAX_TRACK_DAYS} days)" if asked and t0 - asked > timedelta(minutes=1) else ""))
     if not points and vessel.get("lat") is None:
         st.info("Open Waters has no position for this vessel in this period.")
         return {**vessel, "points": points, "track_info": info}
+    if not points and t0:
+        st.info("The vessel was not heard in this period: the map shows its last known position.")
 
     deck = track_deck(points, vessel, info=info, speed_range=speed_range, center_kn=center_kn,
                       height_px=height, **deck_kwargs)
@@ -607,10 +677,10 @@ if __name__ == "__main__":   # demo page: streamlit run vessel_map.py
 
     st.set_page_config(page_title="Vessel map", layout="wide")
     st.title("Vessel position and track")
-    c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+    c1, c2, c3 = st.columns([2, 1, 1])
     q_name = c1.text_input("Name", "EVER GIVEN")
     q_mmsi = c2.text_input("MMSI")
     q_imo = c3.text_input("IMO", help="Alone needs a feeder/partner token; with a name it filters the name search")
-    q_days = c4.number_input("Days of track", 0, 366, 7)
+    q_start, q_end = st_period()
     if q_name or q_mmsi or q_imo:
-        st_vessel_map(mmsi=q_mmsi or None, imo=q_imo or None, name=q_name or None, days=q_days)
+        st_vessel_map(mmsi=q_mmsi or None, imo=q_imo or None, name=q_name or None, start=q_start, end=q_end)
