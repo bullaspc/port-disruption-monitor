@@ -1,14 +1,15 @@
 """Streamlit map of a vessel's last known position and recent track, coloured by speed: purple = slow, green = fast.
 
 Single-file helper over the Open Waters AIS API (https://openwaters.io/api/ais/). Copy it into any Streamlit
-project. Find the vessel by MMSI, IMO or name, fetch its track, and draw it with pydeck (ships with Streamlit):
+project. Find the vessel by name, fetch its track, and draw it with pydeck (ships with Streamlit):
 
     from vessel_map import st_period, st_vessel_map
-    st_vessel_map(name="EVER GIVEN", days=7)        # or mmsi=636026627, or imo=9811000, name="EVER GIVEN"
-    st_vessel_map(name="EVER GIVEN", start="2026-12-15", end="2026-12-18")     # a period, both days included
+    st_vessel_map("EVER GIVEN", days=7)
+    st_vessel_map("EVER GIVEN", start="2026-12-15", end="2026-12-18")          # a period, both days included
     start, end = st_period()                        # start / finish pickers (date and time, UTC)
-    st_vessel_map(name="EVER GIVEN", start=start, end=end)
+    st_vessel_map("EVER GIVEN", start=start, end=end)
 
+When several vessels match the name (a namesake, or the same ship under an earlier flag), a list lets you choose.
 That draws the map, the speed legend and the required source credits, and caches the AIS answers (cache_ttl
 seconds) so reruns do not hit the API's rate limits. Demo page: streamlit run vessel_map.py
 
@@ -22,10 +23,14 @@ Colour: diverging purple -> neutral gray -> green over speed_range (default 0-20
 no speed reported. The track line runs in time order, coloured light blue (older) -> dark blue (newer), so you
 see which point came before which; it is fainter and thinner across a coverage gap (vessel not heard for a while).
 
-IMO: looking a vessel up by IMO alone needs an Open Waters feeder or partner token. Without one, pass the name
-as well (imo=..., name=...): the name search is then filtered by IMO, which every tier can see.
+Numbers: 1 marks the first position of the period, the count marks the last one; tooltips give the ones between.
 
-Needs: requests, streamlit (pydeck comes with it).
+Land: two positions are left unjoined where the straight line between them would cross land_min_km or more of
+land: the vessel went around, or one position is wrong. The coastline is Natural Earth 1:10m (public domain),
+downloaded once (10 MB) to ~/.cache/vessel_map, or to the folder in VESSEL_MAP_CACHE. Without shapely or that
+file every position is joined, and the page says so.
+
+Needs: requests, shapely, streamlit (pydeck and numpy come with it).
 Environment (optional): OPENWATERS_TOKEN = personal token from https://openwaters.io/ais/token (higher limits),
 OPENWATERS_CONTACT = URL or e-mail for the User-Agent the API asks for.
 Data: free for personal, non-commercial use; the source credit lines must be shown wherever the data is
@@ -34,11 +39,14 @@ Data: free for personal, non-commercial use; the source credit lines must be sho
 from __future__ import annotations
 
 import base64
+import functools
+import json
 import logging
 import math
 import os
 import re
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 
 import requests
 
@@ -51,6 +59,9 @@ MAX_TRACK_DAYS = 366
 # personal-token cap): 1 day -> 2 min, 7 days -> 15 min, 30 days -> 1 h, 366 days -> 12 h
 INTERVALS = [("2m", 120), ("5m", 300), ("10m", 600), ("15m", 900), ("30m", 1800), ("1h", 3600), ("2h", 7200),
              ("3h", 10800), ("6h", 21600), ("12h", 43200)]
+
+# Natural Earth 1:10m land polygons (public domain), downloaded once
+LAND_URL = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_10m_land.geojson"
 
 # Diverging slow -> fast: purple arm, neutral gray midpoint, green arm (ColorBrewer PRGn, 4 steps per arm)
 SLOW_TO_FAST = ["#762a83", "#9970ab", "#c2a5cf", "#e7d4e8", "#efefef", "#d9f0d3", "#a6dba0", "#5aae61", "#1b7837"]
@@ -91,7 +102,7 @@ def _get(path: str = "", params: dict | None = None, timeout: int = 30) -> dict 
         raise AISError(f"Open Waters rate limit reached: try again in {wait + ' s' if wait else 'a minute'}.", 429)
     if r.status_code >= 400:
         raise AISError(f"Open Waters answered {r.status_code}: {(r.text or '').strip()[:300]}", r.status_code)
-    return r.json()   # 300 (an IMO several MMSIs report) also lands here: a list of candidates
+    return r.json()
 
 
 def _mmsi(value) -> str:
@@ -101,15 +112,6 @@ def _mmsi(value) -> str:
     if not s.isdigit() or len(s) > 9:
         raise ValueError(f"Not an MMSI: {value!r}")
     return s.zfill(9)
-
-
-def _imo(value) -> str:
-    """Seven digits with a valid check digit; 'IMO 9811000' and 9811000.0 are accepted."""
-    s = re.sub(r"(?i)^\s*imo\s*", "", str(value)).strip()
-    s = s[:-2] if s.endswith(".0") else s
-    if not (len(s) == 7 and s.isdigit()) or sum(int(d) * (7 - i) for i, d in enumerate(s[:6])) % 10 != int(s[6]):
-        raise ValueError(f"Not a valid IMO number: {value!r}")
-    return s
 
 
 def _time(value) -> datetime | None:
@@ -187,62 +189,21 @@ def vessel_details(mmsi) -> dict | None:
     return None if data is None else _vessel(data)
 
 
-def _pick(candidates: list[dict], label: str) -> dict:
-    """Full details of the most recently heard candidate; the others go in its `other_matches`, so the caller
-    can pass mmsi= to choose another."""
-    candidates = sorted(candidates, key=lambda v: v["seen"] or datetime.min.replace(tzinfo=timezone.utc),
-                        reverse=True)
-    best = vessel_details(candidates[0]["mmsi"]) or candidates[0]
-    best["other_matches"] = [{k: v.get(k) for k in ("mmsi", "name", "imo", "flag", "seen")} for v in candidates[1:]]
-    if best["other_matches"]:
-        log.warning("%d vessels match %s; using MMSI %s (most recently heard). Others: %s", len(candidates), label,
-                    best["mmsi"], ", ".join(str(v["mmsi"]) for v in best["other_matches"]))
-    return best
+def match_vessels(name: str) -> list[dict]:
+    """Vessels with exactly this name (case and spacing ignored), else those whose name starts with it; most
+    recently heard first. Raises AISError when there is none."""
+    hits = search_vessels(name)
+    key = " ".join(name.split()).casefold()
+    hits = [v for v in hits if " ".join(v["name"].split()).casefold() == key] or hits
+    if not hits:
+        raise AISError(f"No vessel named like {name!r}.", 404)
+    return sorted(hits, key=lambda v: v["seen"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
 
 
-def find_vessel(mmsi=None, imo=None, name: str | None = None) -> dict:
-    """One vessel's last known state, found by MMSI, IMO or name (first given wins, in that order).
-
-    Name: exact (case-insensitive) matches first, else name-prefix matches; the most recently heard is used and
-    the others are listed in `other_matches`. IMO + name: the name search filtered by IMO (works without a
-    token). IMO alone: needs a feeder or partner token in OPENWATERS_TOKEN.
-    """
-    if mmsi is not None and str(mmsi).strip():
-        v = vessel_details(mmsi)
-        if v is None:
-            raise AISError(f"Open Waters has never heard MMSI {_mmsi(mmsi)}.", 404)
-        return v
-
-    if imo is not None and str(imo).strip():
-        want = _imo(imo)
-        if name:
-            hits = [v for v in search_vessels(name) if str(v.get("imo") or "") == want]
-            if not hits:
-                raise AISError(f"No vessel named like {name!r} reports IMO {want}.", 404)
-            return _pick(hits, f"IMO {want}")
-        try:
-            data = _get(f"/{want}")   # seven digits are read as an IMO number
-        except AISError as e:
-            if e.status in (401, 403):
-                raise AISError("Looking a vessel up by IMO alone needs an Open Waters feeder or partner token "
-                               "(OPENWATERS_TOKEN). Without one, pass the name too: imo=..., name=... filters "
-                               "the name search by IMO.", e.status) from e
-            raise
-        if data is None:
-            raise AISError(f"No vessel reports IMO {want}.", 404)
-        if data.get("features"):   # 300: several MMSIs report this IMO
-            return _pick([_vessel(f) for f in data["features"]], f"IMO {want}")
-        return _vessel(data)
-
-    if name and name.strip():
-        hits = search_vessels(name)
-        key = " ".join(name.split()).casefold()
-        exact = [v for v in hits if " ".join(v["name"].split()).casefold() == key]
-        if not (exact or hits):
-            raise AISError(f"No vessel named like {name!r}.", 404)
-        return _pick(exact or hits, repr(name))
-
-    raise ValueError("Give mmsi, imo or name.")
+def find_vessel(name: str) -> dict:
+    """Last known state of the vessel with this name; of several, the most recently heard (see match_vessels)."""
+    best = match_vessels(name)[0]
+    return vessel_details(best["mmsi"]) or best
 
 
 def _pick_interval(span: timedelta, max_points: int = 950) -> str:
@@ -457,6 +418,95 @@ def fit_view(lats, lons, width_px: int = 900, height_px: int = 500) -> tuple[flo
     return (lat0 + lat1) / 2, (lon0 + lon1) / 2, max(1.0, min(zoom, 11.0))
 
 
+def load_land(source: str = LAND_URL, cache_dir: str | None = None):
+    """Land polygons for track_deck(land=...), as (STRtree, tiles). `source` is a GeoJSON URL, downloaded once into
+    cache_dir, or a local path. Large polygons are cut into 5-degree tiles, so a leg is only compared with the
+    coastline near it (about 1.5 s once, then milliseconds a track). Needs shapely."""
+    folder = cache_dir or os.getenv("VESSEL_MAP_CACHE") or Path.home() / ".cache" / "vessel_map"
+    return _load_land(source, str(folder))
+
+
+@functools.lru_cache(maxsize=2)
+def _load_land(source: str, cache_dir: str):
+    import numpy as np
+    import shapely
+    from shapely.geometry import shape
+
+    path = Path(source)
+    if source.startswith(("http://", "https://")):
+        path = Path(cache_dir) / source.rsplit("/", 1)[-1]
+        if not path.exists():
+            r = requests.get(source, timeout=60)
+            r.raise_for_status()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".{os.getpid()}.part")
+            tmp.write_bytes(r.content)
+            tmp.replace(path)   # never leave a half-written file to be read next time
+    tiles = []
+    for f in json.loads(path.read_text(encoding="utf-8")).get("features", []):
+        g = shape(f["geometry"])
+        for poly in getattr(g, "geoms", [g]):
+            if len(poly.exterior.coords) < 2000:
+                tiles.append(poly)
+                continue
+            x0, y0, x1, y1 = poly.bounds
+            for x in np.arange(math.floor(x0 / 5) * 5, x1, 5):
+                for y in np.arange(math.floor(y0 / 5) * 5, y1, 5):
+                    piece = shapely.clip_by_rect(poly, x, y, x + 5, y + 5)
+                    if not piece.is_empty:
+                        tiles.append(piece)
+    tiles = np.array(tiles, dtype=object)
+    return shapely.STRtree(tiles), tiles
+
+
+def legs_over_land(points: list[dict], land, min_km: float = 1.0) -> list[bool]:
+    """One flag per leg (point i to i+1): True where the straight line crosses at least min_km of land, so the
+    vessel cannot have sailed it. Land the leg starts or ends on is not counted: a ship at a berth is often
+    inside the generalised coastline."""
+    n = len(points) - 1
+    if n < 1 or land is None:
+        return [False] * max(n, 0)
+    import numpy as np
+    import shapely
+
+    tree, tiles = land
+    xy = np.column_stack([_unwrap([p["lon"] for p in points]), [p["lat"] for p in points]]).astype(float)
+    on_land = np.zeros(n)
+    for shift in (0, 360, -360):   # an unwrapped track can run past +/-180; the land does not
+        ends = xy + [shift, 0]
+        if shift and not ((ends[:, 0] >= -180) & (ends[:, 0] <= 180)).any():
+            continue
+        lines = shapely.linestrings(np.stack([ends[:-1], ends[1:]], axis=1))
+        li, ti = tree.query(lines, predicate="intersects")
+        for leg in np.unique(li):
+            on_land[leg] += _crossed(lines[leg], tiles[ti[li == leg]], ends[leg:leg + 2])
+    # a piece lies along its leg, so its share of the length in degrees is its share in km
+    lat, lon = np.radians(xy[:, 1]), np.radians(xy[:, 0])
+    a = np.sin(np.diff(lat) / 2) ** 2 + np.cos(lat[:-1]) * np.cos(lat[1:]) * np.sin(np.diff(lon) / 2) ** 2
+    km = 2 * 6371.0 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+    deg = np.hypot(*np.diff(xy, axis=0).T)
+    return [bool(x) for x in np.divide(on_land, deg, out=np.zeros(n), where=deg > 0) * km >= min_km]
+
+
+def _crossed(line, tiles, ends) -> float:
+    """Length (degrees) of the land a leg crosses between its ends: pieces from neighbouring tiles are joined
+    first, then any stretch that touches the start or end of the leg is left out."""
+    import shapely
+
+    parts = []
+    for tile in tiles:
+        try:
+            parts += [g for g in shapely.get_parts(shapely.intersection(line, tile))
+                      if g.geom_type == "LineString" and g.length > 0]
+        except shapely.errors.GEOSException:   # an odd tile: skip it
+            continue
+    if not parts:
+        return 0.0
+    ends = shapely.points(ends)
+    return float(sum(g.length for g in shapely.get_parts(shapely.line_merge(shapely.MultiLineString(parts)))
+                     if shapely.distance(g, ends).min() > 1e-7))
+
+
 def _arrow_icon(rgb: list[int]) -> dict:
     """IconLayer icon: an arrow pointing up (north), filled with the speed colour, dark outline."""
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="-16 -16 32 32">'
@@ -468,12 +518,14 @@ def _arrow_icon(rgb: list[int]) -> dict:
 
 def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | None = None,
                speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None, gap_hours: float = 2,
-               map_style=None, width_px: int = 900, height_px: int = 500):
+               land=None, land_min_km: float = 1.0, map_style=None, width_px: int = 900, height_px: int = 500):
     """pydeck Deck: positions coloured by speed (sog, knots), joined in time order by a line coloured by time
     (light blue = older -> dark blue = newer, so you see which point came before which; fainter and thinner
-    across gaps longer than gap_hours or 3 sampling intervals), and the vessel's last known position as
-    an arrow along its heading (or course), labelled with its name. `points` are dicts with lat, lon and
-    optionally sog, time, cog, heading, nav_status, new_stretch: vessel_track()'s output or your own rows.
+    across gaps longer than gap_hours or 3 sampling intervals), the first and last position numbered, and the
+    vessel's last known position as an arrow along its heading (or course), labelled with its name. With
+    land=load_land(), positions are left unjoined where the line would cross land_min_km of land. `points` are
+    dicts with lat, lon and optionally sog, time, cog, heading, nav_status, new_stretch: vessel_track()'s output
+    or your own rows.
     Each point's tooltip shows its next port and ETA: the row's own destination / eta when it has them (e.g. your
     AIS table with static data joined), else the vessel's latest report, marked as such, because the Open Waters
     track carries no voyage data per position. map_style=None lets Streamlit pick its light/dark basemap.
@@ -509,8 +561,11 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
         fracs = [(t - ts[0]).total_seconds() / (ts[-1] - ts[0]).total_seconds() for t in ts]
     else:
         fracs = [i / max(len(points) - 1, 1) for i in range(len(points))]
+    over_land = legs_over_land(points, land, land_min_km)
     legs, gaps = [], []
     for i in range(1, len(points)):
+        if over_land[i - 1]:   # not sailed: the vessel went around, or a position is wrong
+            continue
         a, b = points[i - 1], points[i]
         dt = (b["time"] - a["time"]).total_seconds() if a.get("time") and b.get("time") else 0
         rgb = time_color((fracs[i - 1] + fracs[i]) / 2)
@@ -570,8 +625,8 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
         here = [{"lon": vessel["lon"], "lat": vessel["lat"], "title": f"{name}: {what}",
                  "body": body, "label": name,
                  "angle": -float(bearing or 0), "icon": _arrow_icon(rgb), "fill": rgb + [255]}]
-        layers.append(pdk.Layer("ScatterplotLayer", here, get_position="[lon, lat]", get_fill_color=[255, 255, 255, 210],
-                                get_radius=1, radius_min_pixels=14, radius_max_pixels=14, pickable=True))
+        layers.append(pdk.Layer("ScatterplotLayer", here, get_position="[lon, lat]",
+                                get_fill_color=[255, 255, 255, 210], get_radius=1, radius_min_pixels=14, radius_max_pixels=14, pickable=True))
         if bearing is not None:
             layers.append(pdk.Layer("IconLayer", here, get_position="[lon, lat]", get_icon="icon", get_size=28,
                                     size_units='"pixels"', get_angle="angle", pickable=True))
@@ -584,6 +639,20 @@ def track_deck(points: list[dict], vessel: dict | None = None, *, info: dict | N
                                 get_color=[25, 25, 25], get_pixel_offset=[0, -22],
                                 outline_width=3, outline_color=[255, 255, 255, 230],
                                 font_settings={"sdf": True}))
+
+    # number of the first and last position, in the colours of the line's two ends; one on each side of its dot,
+    # so both can be read when the vessel is back where it started
+    marks = []
+    if points:
+        marks.append({"lon": points[0]["lon"], "lat": points[0]["lat"], "text": "1", "anchor": "end",
+                      "offset": [-18, 0], "fill": _rgb(OLD_TO_NEW[0]), "ink": OUTLINE})
+    if len(points) > 1:
+        marks.append({"lon": points[-1]["lon"], "lat": points[-1]["lat"], "text": str(len(points)),
+                      "anchor": "start", "offset": [18, 0], "fill": _rgb(OLD_TO_NEW[-1]), "ink": [255, 255, 255]})
+    layers.append(pdk.Layer("TextLayer", marks, get_position="[lon, lat]", get_text="text", get_size=13,
+                            font_weight='"bold"', font_family='"system-ui, Helvetica, Arial, sans-serif"',
+                            get_color="ink", get_text_anchor="anchor", get_pixel_offset="offset", background=True,
+                            get_background_color="fill", background_padding=[5, 3]))
 
     lats = [p["lat"] for p in points] + ([vessel["lat"]] if vessel.get("lat") is not None else [])
     lons = [p["lon"] for p in points] + ([vessel["lon"]] if vessel.get("lon") is not None else [])
@@ -613,29 +682,51 @@ def st_period(days: int = 7, key: str = "vessel_period") -> tuple[datetime, date
     return datetime.combine(d0, h0, tzinfo=timezone.utc), datetime.combine(d1, h1, tzinfo=timezone.utc)
 
 
-def _fetch(mmsi, imo, name, days, start, end):
-    if start:
-        track_period(start, end)   # a bad period fails before any request
-    vessel = find_vessel(mmsi=mmsi, imo=imo, name=name)
-    points, info = vessel_track(vessel["mmsi"], days=days, start=start, end=end) if (days or start) else ([], {})
+def _fetch(mmsi, days, start, end):
+    vessel = vessel_details(mmsi)
+    if vessel is None:
+        raise AISError(f"Open Waters has never heard MMSI {_mmsi(mmsi)}.", 404)
+    points, info = vessel_track(mmsi, days=days, start=start, end=end) if (days or start) else ([], {})
     return vessel, points, info
 
 
-def st_vessel_map(mmsi=None, imo=None, name: str | None = None, *, days: float = 7, start=None, end=None,
+def _try_land():
+    """(land, error): offline or without shapely the map still draws, with every position joined."""
+    try:
+        return load_land(), None
+    except Exception as e:  # noqa: BLE001
+        log.warning("Land check unavailable: %s", e)
+        return None, str(e)
+
+
+def st_vessel_map(name: str, *, days: float = 7, start=None, end=None,
                   speed_range: tuple[float, float] = (0, 20), center_kn: float | None = None,
-                  height: int = 500, cache_ttl: int = 300, key: str | None = None, **deck_kwargs) -> dict | None:
-    """Draw a vessel's last known position and its track in Streamlit: a one-line summary, the pydeck map, the
-    legends and the source credits. The track covers start..end (dates, datetimes or ISO text, UTC; a finish date
-    counts whole; no finish = now), else the last `days`. days=0 and no start: last position only. For a period
-    that finished before the vessel was last heard, the arrow marks its last position in that period.
-    Find the vessel by mmsi, imo or name (see find_vessel). AIS answers are cached for cache_ttl seconds.
-    Returns the vessel dict (with `points` and `track_info` added), or None after showing an error.
-    Extra keywords go to track_deck (gap_hours, map_style)."""
+                  height: int = 500, cache_ttl: int = 300, key: str | None = None, land_min_km: float = 1.0,
+                  **deck_kwargs) -> dict | None:
+    """Draw the last known position and track of the vessel with this name in Streamlit: a one-line summary, the
+    pydeck map, the legends and the source credits. When several vessels match the name, a list above the map
+    chooses between them (the most recently heard first).
+    The track covers start..end (dates, datetimes or ISO text, UTC; a finish date counts whole; no finish = now),
+    else the last `days`. days=0 and no start: last position only. For a period that finished before the vessel
+    was last heard, the arrow marks its last position in that period. Positions are left unjoined where the line
+    would cross land_min_km of land. AIS answers are cached for cache_ttl seconds. Give a `key` when you draw the
+    same name twice on a page. Returns the vessel dict (with `points` and `track_info` added), or None after
+    showing an error. Extra keywords go to track_deck (gap_hours, map_style)."""
     import streamlit as st
 
-    fetch = st.cache_data(ttl=cache_ttl, show_spinner="Fetching AIS positions…")(_fetch)
+    cached = st.cache_data(ttl=cache_ttl, show_spinner="Fetching AIS positions…")
     try:
-        vessel, points, info = fetch(mmsi, imo, name, days, start, end)
+        if start:
+            track_period(start, end)   # a bad period fails before any request
+        found = {str(v["mmsi"]): v for v in cached(match_vessels)(name)}
+        mmsi = next(iter(found))
+        if len(found) > 1:
+            mmsi = st.selectbox(
+                f"{len(found)} vessels match this name", list(found), key=f"vessel_pick_{key or name}",
+                format_func=lambda m: " · ".join((
+                    found[m]["name"], f"flag {found[m].get('flag') or '?'}", f"MMSI {m}",
+                    "last heard " + (f"{found[m]['seen']:%Y-%m-%d}" if found[m]["seen"] else "?"))))
+        vessel, points, info = cached(_fetch)(mmsi, days, start, end)
     except (AISError, ValueError, requests.RequestException) as e:
         st.error(str(e))
         return None
@@ -647,10 +738,6 @@ def st_vessel_map(mmsi=None, imo=None, name: str | None = None, *, days: float =
                f"{sog:.1f} kn" if sog is not None else "", vessel.get("nav_status_text") or "",
                f"{len(points)} positions" if points else ("no positions in this period" if (days or start) else "")]
     st.markdown(" · ".join(x for x in summary if x))
-    if vessel.get("other_matches"):
-        st.caption("Also matching (pass mmsi= to choose): " + ", ".join(
-            f"{m['mmsi']} {m.get('name') or ''} (last heard {_fmt_time(m.get('seen'))})"
-            for m in vessel["other_matches"][:5]))
     t0, t1 = _as_time(info.get("from")), _as_time(info.get("to"))
     if t0 and t1:
         asked = _moment(start)
@@ -662,12 +749,20 @@ def st_vessel_map(mmsi=None, imo=None, name: str | None = None, *, days: float =
     if not points and t0:
         st.info("The vessel was not heard in this period: the map shows its last known position.")
 
-    deck = track_deck(points, vessel, info=info, speed_range=speed_range, center_kn=center_kn,
-                      height_px=height, **deck_kwargs)
+    land, land_err = None, None
+    if len(points) > 1:
+        land, land_err = st.cache_resource(ttl=3600, show_spinner="Loading the coastline…")(_try_land)()
+    deck = track_deck(points, vessel, info=info, speed_range=speed_range, center_kn=center_kn, land=land,
+                      land_min_km=land_min_km, height_px=height, **deck_kwargs)
     st.pydeck_chart(deck, height=height, key=key)
     hollow = any(_num(p.get("sog")) is None for p in points)
     span = (points[0].get("time"), points[-1].get("time")) if len(points) > 1 else None
     st.markdown(legend_html(speed_range, center_kn, hollow, time_range=span), unsafe_allow_html=True)
+    unjoined = sum(legs_over_land(points, land, land_min_km))
+    if unjoined:
+        st.caption(f"{unjoined} pair(s) of consecutive positions not joined: the straight line would cross land.")
+    if land_err:
+        st.caption(f"Land check unavailable, so the line may cross land: {land_err}")
     st.caption(credits(vessel, info))
     return {**vessel, "points": points, "track_info": info}
 
@@ -677,10 +772,7 @@ if __name__ == "__main__":   # demo page: streamlit run vessel_map.py
 
     st.set_page_config(page_title="Vessel map", layout="wide")
     st.title("Vessel position and track")
-    c1, c2, c3 = st.columns([2, 1, 1])
-    q_name = c1.text_input("Name", "EVER GIVEN")
-    q_mmsi = c2.text_input("MMSI")
-    q_imo = c3.text_input("IMO", help="Alone needs a feeder/partner token; with a name it filters the name search")
+    q_name = st.text_input("Vessel name", "EVER GIVEN")
     q_start, q_end = st_period()
-    if q_name or q_mmsi or q_imo:
-        st_vessel_map(mmsi=q_mmsi or None, imo=q_imo or None, name=q_name or None, start=q_start, end=q_end)
+    if q_name.strip():
+        st_vessel_map(q_name, start=q_start, end=q_end)
